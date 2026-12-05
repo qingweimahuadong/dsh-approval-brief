@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Approval brief",
+    "description": "Adds a five-section explanation to the permission approval card: what the operation does, why it needs the permission, the risk, what refusing means, and a recommendation. The explaining model is chosen in Settings; the brief appears only in the card and never enters the conversation or the parent agent's context."
+  }
+}

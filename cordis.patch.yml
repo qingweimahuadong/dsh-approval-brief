@@ -1,0 +1,8 @@
+# dsh-approval-brief bundle patch: one Loader row for the package.
+#
+# The switch and the model choice live in the plugin's own page under
+# Settings → 审批解释, persisted at <profile>/data/dsh-approval-brief/config.json
+# (not in this patch), so editing them never rewrites the profile layer.
+- insert:
+    - id: approval-brief
+      name: 'dsh-approval-brief'
