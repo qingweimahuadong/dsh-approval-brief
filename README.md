@@ -74,6 +74,37 @@ Restart DSH, then refresh the page.
 - **Model**: defaults to "follow the current session model"; the dropdown is populated from the same host catalog the composer's model menu uses, and a selection applies immediately;
 - **Test once**: generates a sample brief inline — no approval card, no session impact.
 
+## Auto-approve (v0.2, dangerous)
+
+**Settings → Approval brief** also carries an auto-approve group. When a request matches an enabled switch it is granted `allowed-once` and no card appears; anything else — no match, timeout, any error — falls back to the human card.
+
+| Switch | Covers | How it decides |
+|---|---|---|
+| Read-only / query (look, don't touch) | reads, image reads, `grep`/`glob`, listing a directory (`ls`/`dir`), session queries, web queries, listing plugins/bundles (`plugin_manager` `list_*`), and shell commands that can be proven read-only (`cat`, `Get-Content`, `git status`, …) | deterministic rules, no model call |
+| Low (changes, but reversible) | project-local creates/edits, formatting/lint/tests/builds, non-destructive git, cleanup of objects created in this session | reviewer model says low |
+| Medium | deletes/overwrites of pre-existing files, force push, production reads/writes/deploys, external sends, permission or system changes | reviewer model says medium |
+| High (strongly discouraged) | sensitive data leaving a trust boundary, credential changes, moving sensitive files out of the workspace | reviewer model says high |
+
+All switches default to off. **The high-risk switch removes the last human check**; DSH's own Auto review hard-denies high risk.
+
+Each level has a second **Show notice** switch:
+
+- **On**: after an auto-approval the bottom-right corner shows a notice (tool, level, source, reason) and the call runs ~0.8 s later, so you can see the permission was used;
+- **Off**: silent approval with no notice;
+- Levels without auto-approve still show the native approval card as before.
+
+> The native card and an automatic grant cannot coexist: once the card appears someone must answer it, while auto-approve requires the plugin to answer before the card exists. The notice is therefore the plugin's own overlay, not the native card.
+
+Enabling the medium or high switch first opens a confirmation dialog. The checkbox “I have read the disclaimer and accept the risk” must be ticked before the second confirmation; it starts **unchecked the first time** and is remembered (pre-checked afterwards). Clicking confirm without it shows red text and shakes the checkbox instead of saving.
+
+Safety design:
+
+- Fail closed on every uncertainty: reviewer timeout (8 s), invalid output, missing call arguments, or no available model all return `next()`.
+- Justifications and commands are untrusted input used only as review material — never approved by keyword.
+- Requests already denied by Auto review (`Auto review denied tool`) are never auto-approved.
+- Every decision is appended to `<profile>/data/dsh-approval-brief/auto-approve.log` and the latest ones are visible in the settings page.
+- Grants are one-shot (`allowed-once`); nothing persists and DSH's sandbox/approval policy is unchanged.
+
 ## Rebuild it yourself
 
 If another DSH client cannot install this, paste `docs/RECREATE.md` into that DSH/DeepSeek conversation and let it rebuild the plugin from the specification.
@@ -81,7 +112,7 @@ If another DSH client cannot install this, paste `docs/RECREATE.md` into that DS
 ## Boundaries (deliberate)
 
 - No system prompt, no AGENTS.md, no session events; the parent agent sees exactly what it would without the plugin.
-- No say in the decision: it observes `approval/request` and always returns `next()`.
+- **It has no say in the decision by default**: with every auto-approve switch off it observes `approval/request` and always returns `next()`. Only an explicitly enabled switch can answer `allowed-once` for a matching request.
 - Briefs are not persisted into the session log (by design).
 - Local cache for 10 minutes; switching mode regenerates.
 
@@ -90,15 +121,19 @@ If another DSH client cannot install this, paste `docs/RECREATE.md` into that DS
 - One model call and 2–5 seconds per brief; the approval never waits.
 - The brief is the same model justifying its own request; the advice and consequences sections counter self-justification but are not an independent audit.
 - The catalog depends on the host exposing `modelController`; without it the dropdown only offers "follow the session model".
+- Auto-approve spends one extra model call; the approval request carries no arguments, so the plugin recovers them from the session log by `callId` and refuses to auto-judge when it cannot.
+- The brief lives in the plugin's own client code. If the plugin is disabled or being reloaded when an approval appears (most often the "enable plugin" request itself), the card has no brief section, or shows "cannot reach the plugin host" with a Retry button. The approval still works; approve and retry, or refresh the page afterwards.
 
 ## Development
 
 ```
-index.js         host half: approval listener, generation, six routes, config
+index.js         host half: approval listener, auto-approve decisions, generation, HTTP routes, config
+auto.js          read-only classifier, reviewer prompt/parse, risk review call
 client.js        browser half: approval-card renderer + settings page
 cordis.patch.yml bundle patch
 locale/*.json    plugin metadata (zh/en)
 scripts/smoke-host.mjs  host smoke test (strict Proxy mimicking the Cordis guard)
+scripts/smoke-auto.mjs  offline tests for the read-only classifier, risk JSON, config merge
 ```
 
 Host changes require a DSH restart; `client.js` changes only need a page refresh.

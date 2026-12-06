@@ -11,9 +11,10 @@
  * 所有对外入口都吞掉异常：本插件最坏的结局只能是「卡片里没有说明」，
  * 绝不能让宿主启动失败。
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { isProvablyReadOnlyShell, isStructurallyReadOnly, reviewRisk } from './auto.js'
 
 const PLUGIN = 'dsh-approval-brief'
 const ROUTE = '/approval-brief'
@@ -22,6 +23,22 @@ const CACHE_TTL_MS = 10 * 60_000
 const MAX_ARGS_CHARS = 12_000
 const MAX_BODY_BYTES = 256 * 1024
 const STATE_KEY = '__dshApprovalBrief'
+const AUTO_REVIEW_TIMEOUT_MS = 8_000
+const AUTO_MAX_IN_FLIGHT = 3
+const AUTO_LOG_LIMIT = 100
+
+const DEFAULT_AUTO = {
+  enabled: false,
+  readOnly: false,
+  low: false,
+  medium: false,
+  high: false,
+  showReadOnly: true,
+  showLow: true,
+  showMedium: true,
+  showHigh: true,
+  disclaimerAcknowledged: false
+}
 
 const DEFAULT_CONFIG = {
   enabled: true,
@@ -32,7 +49,8 @@ const DEFAULT_CONFIG = {
   language: 'zh',
   provider: '',
   model: '',
-  reasoningEffort: 'max'
+  reasoningEffort: 'max',
+  auto: { ...DEFAULT_AUTO }
 }
 
 // ── 进程内状态（挂 globalThis，HMR 不丢）────────────────────────────────────
@@ -41,13 +59,30 @@ function state() {
   const holder = globalThis
   let current = holder[STATE_KEY]
   if (current === undefined || typeof current !== 'object' || current === null) {
-    current = { entries: new Map(), inFlight: new Map(), routes: new Map(), stats: { seen: 0, generated: 0, failed: 0 } }
+    current = {
+      entries: new Map(),
+      inFlight: new Map(),
+      routes: new Map(),
+      stats: { seen: 0, generated: 0, failed: 0 },
+      autoLog: [],
+      autoStats: { approved: 0, manual: 0, failed: 0, busy: 0 },
+      autoInFlight: 0,
+      autoRiskCache: new Map(),
+      autoClients: new Set(),
+      autoNoticeSeq: 0
+    }
     holder[STATE_KEY] = current
   }
   if (!(current.entries instanceof Map)) current.entries = new Map()
   if (!(current.inFlight instanceof Map)) current.inFlight = new Map()
   if (!(current.routes instanceof Map)) current.routes = new Map()
   if (typeof current.stats !== 'object' || current.stats === null) current.stats = { seen: 0, generated: 0, failed: 0 }
+  if (!Array.isArray(current.autoLog)) current.autoLog = []
+  if (typeof current.autoStats !== 'object' || current.autoStats === null) current.autoStats = { approved: 0, manual: 0, failed: 0, busy: 0 }
+  if (typeof current.autoInFlight !== 'number' || !Number.isFinite(current.autoInFlight)) current.autoInFlight = 0
+  if (!(current.autoRiskCache instanceof Map)) current.autoRiskCache = new Map()
+  if (!(current.autoClients instanceof Set)) current.autoClients = new Set()
+  if (typeof current.autoNoticeSeq !== 'number' || !Number.isFinite(current.autoNoticeSeq)) current.autoNoticeSeq = 0
   return current
 }
 
@@ -96,7 +131,7 @@ function readConfig() {
 
 /** 只接受已知字段与合法取值。 */
 function normalizeConfig(value) {
-  const out = { ...DEFAULT_CONFIG }
+  const out = { ...DEFAULT_CONFIG, auto: { ...DEFAULT_AUTO } }
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return out
   if (typeof value.enabled === 'boolean') out.enabled = value.enabled
   if (value.mode === 'brief' || value.mode === 'full') out.mode = value.mode
@@ -106,12 +141,22 @@ function normalizeConfig(value) {
   if (value.reasoningEffort === 'low' || value.reasoningEffort === 'high' || value.reasoningEffort === 'max') {
     out.reasoningEffort = value.reasoningEffort
   }
+  if (value.auto !== null && typeof value.auto === 'object' && !Array.isArray(value.auto)) {
+    for (const key of Object.keys(DEFAULT_AUTO)) {
+      if (typeof value.auto[key] === 'boolean') out.auto[key] = value.auto[key]
+    }
+  }
   return out
 }
 
-/** 原子写配置；失败抛给调用方，由路由回答 500。 */
+/** 原子写配置；patch.auto 按字段合并，避免只改一个开关时把其它开关清掉。 */
 function writeConfig(patch) {
-  const next = normalizeConfig({ ...readConfig(), ...patch })
+  const current = readConfig()
+  const merged = { ...current, ...patch }
+  if (patch !== null && typeof patch === 'object' && patch.auto !== null && typeof patch.auto === 'object' && !Array.isArray(patch.auto)) {
+    merged.auto = { ...current.auto, ...patch.auto }
+  }
+  const next = normalizeConfig(merged)
   mkdirSync(dataDir(), { recursive: true })
   const path = configPath()
   const tmp = path + '.tmp'
@@ -198,6 +243,250 @@ function effectiveRoute(ctx, callId) {
 function resolveRoute(ctx, payload) {
   const route = effectiveRoute(ctx, payload?.callId)
   return route.source === 'none' ? undefined : route
+}
+
+// ── 自动审批 ────────────────────────────────────────────────────────────────
+
+/**
+ * 用 callId 在会话日志里找回这次待审批的 tool/call 实参。
+ * 审批请求本身不携带实参，但工具调用事件先于审批落盘。
+ */
+function pendingCallOf(agent, callId) {
+  if (typeof callId !== 'string' || callId === '') return null
+  try {
+    const session = agent === undefined || agent === null ? undefined : agent.session
+    if (session === undefined || typeof session.snapshotEvents !== 'function') return null
+    const events = session.snapshotEvents()
+    if (!Array.isArray(events)) return null
+    const floor = Math.max(0, events.length - 4000)
+    for (let index = events.length - 1; index >= floor; index -= 1) {
+      const event = events[index]
+      if (event === undefined || event === null || event.type !== 'tool/call') continue
+      const data = event.data
+      if (data === undefined || data === null) continue
+      if (String(data.callId) !== String(callId)) continue
+      return { name: String(data.name ?? ''), arguments: typeof data.arguments === 'string' ? data.arguments : '' }
+    }
+  } catch {
+    /* 会话日志读取失败就当拿不到实参 */
+  }
+  return null
+}
+
+/** 某个等级的"弹窗提示"是否开启（缺省视为开）。 */
+function showFlagFor(auto, level) {
+  if (level === 'readOnly') return auto.showReadOnly !== false
+  if (level === 'low') return auto.showLow !== false
+  if (level === 'medium') return auto.showMedium !== false
+  if (level === 'high') return auto.showHigh !== false
+  return false
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    if (typeof timer.unref === 'function') timer.unref()
+  })
+}
+
+/** 把一次自动通过推给所有打开页面的通知浮层。 */
+function broadcastAuto(notice) {
+  const payload = 'event: auto\ndata: ' + JSON.stringify(notice) + '\n\n'
+  const clients = state().autoClients
+  for (const client of clients) {
+    try {
+      client.write(payload)
+    } catch {
+      clients.delete(client)
+    }
+  }
+}
+
+/**
+ * 放行并在需要时先推通知（通知可见时多等 800ms，让用户先看见再执行）。
+ * @param {object} entry - tool/callId/risk/level/source/reason
+ * @param {object} auto - 当前 auto 配置
+ * @returns {Promise<'allowed-once'>}
+ */
+async function grantWithNotice(entry, auto) {
+  recordAuto({
+    tool: entry.tool,
+    callId: entry.callId,
+    risk: entry.risk,
+    level: entry.level,
+    source: entry.source,
+    outcome: 'allowed',
+    reason: entry.reason
+  })
+  const store = state()
+  if (showFlagFor(auto, entry.level) && store.autoClients.size > 0) {
+    store.autoNoticeSeq += 1
+    broadcastAuto({
+      seq: store.autoNoticeSeq,
+      at: new Date().toISOString(),
+      tool: entry.tool,
+      risk: entry.risk,
+      level: entry.level,
+      source: entry.source,
+      reason: typeof entry.reason === 'string' ? entry.reason.slice(0, 200) : ''
+    })
+    trace('auto: notice seq=' + store.autoNoticeSeq + ' level=' + String(entry.level))
+    await sleep(800)
+  }
+  return 'allowed-once'
+}
+
+/** 记录一次自动判定：内存环形缓冲 + 追加 JSONL，不在日志里写完整实参。 */
+function recordAuto(entry) {
+  const store = state()
+  const record = {
+    at: new Date().toISOString(),
+    tool: entry.tool,
+    callId: entry.callId,
+    risk: entry.risk,
+    level: entry.level === undefined ? entry.risk : entry.level,
+    source: entry.source,
+    outcome: entry.outcome,
+    reason: typeof entry.reason === 'string' ? entry.reason.slice(0, 240) : ''
+  }
+  store.autoLog.push(record)
+  while (store.autoLog.length > AUTO_LOG_LIMIT) store.autoLog.shift()
+  if (record.outcome === 'allowed') store.autoStats.approved += 1
+  else store.autoStats.manual += 1
+  try {
+    mkdirSync(dataDir(), { recursive: true })
+    appendFileSync(join(dataDir(), 'auto-approve.log'), JSON.stringify(record) + '\n', 'utf8')
+  } catch {
+    /* 审计写入失败不影响审批 */
+  }
+  trace('auto: ' + record.source + ' level=' + String(record.level) + ' risk=' + record.risk + ' tool=' + record.tool + ' outcome=' + record.outcome)
+  return record
+}
+
+/** 取缓存的评审结果；过期或不存在返回 undefined。 */
+function cachedRisk(callId) {
+  if (callId === '') return undefined
+  const cache = state().autoRiskCache
+  const hit = cache.get(callId)
+  if (hit === undefined) return undefined
+  if (Date.now() - hit.at > CACHE_TTL_MS) {
+    cache.delete(callId)
+    return undefined
+  }
+  return hit.risk
+}
+
+function rememberRisk(callId, risk) {
+  if (callId === '') return
+  const cache = state().autoRiskCache
+  cache.set(callId, { at: Date.now(), risk })
+  while (cache.size > 200) {
+    const oldest = cache.keys().next()
+    if (oldest.done === true) break
+    cache.delete(oldest.value)
+  }
+}
+
+/**
+ * 自动审批的唯一入口：返回 'allowed-once' 表示放行，undefined 表示交给人工。
+ * 任何不确定都返回 undefined（fail-closed）。
+ */
+async function autoDecide(ctx, request) {
+  const config = readConfig()
+  const auto = config.auto
+  if (auto.enabled !== true) return undefined
+
+  const reason = typeof request.reason === 'string' ? request.reason : ''
+  // 上游 Auto review 已经拒绝过的调用，不再用第二个评审推翻它。
+  if (reason.startsWith('Auto review denied tool')) {
+    trace('auto: skip auto-review denial')
+    return undefined
+  }
+
+  const callId = typeof request.callId === 'string' ? request.callId : ''
+  const toolName = String(request.toolName ?? '')
+  const call = callId === '' ? null : pendingCallOf(request.agent, callId)
+
+  if (auto.readOnly === true) {
+    if (isStructurallyReadOnly(toolName) && (call === null || call.name === toolName)) {
+      return await grantWithNotice({ tool: toolName, callId, risk: 'low', level: 'readOnly', source: 'readonly-tool' }, auto)
+    }
+    // 工具能写但这次动作只是查询（如 plugin_manager list_plugins）：看实参再判只读。
+    if (call !== null && (call.name === '' || call.name === toolName) && isStructurallyReadOnly(call.name, call.arguments)) {
+      return await grantWithNotice({ tool: call.name === '' ? toolName : call.name, callId, risk: 'low', level: 'readOnly', source: 'readonly-tool' }, auto)
+    }
+    if (call !== null && isProvablyReadOnlyShell(call.name, call.arguments)) {
+      return await grantWithNotice({ tool: call.name === '' ? toolName : call.name, callId, risk: 'low', level: 'readOnly', source: 'readonly-shell' }, auto)
+    }
+  }
+
+  if (auto.low !== true && auto.medium !== true && auto.high !== true) return undefined
+  if (call === null) {
+    trace('auto: no tool-call arguments, delegating')
+    return undefined
+  }
+
+  const route = effectiveRoute(ctx, callId)
+  if (route.source === 'none') {
+    trace('auto: no reviewer route, delegating')
+    return undefined
+  }
+
+  const store = state()
+  if (store.autoInFlight >= AUTO_MAX_IN_FLIGHT) {
+    store.autoStats.busy += 1
+    trace('auto: reviewer busy, delegating')
+    return undefined
+  }
+
+  let risk = cachedRisk(callId)
+  let reasonText = ''
+  if (risk === undefined) {
+    store.autoInFlight += 1
+    try {
+      const verdict = await reviewRisk(ctx.llm, {
+        route,
+        toolName: call.name === '' ? toolName : call.name,
+        argumentsText: call.arguments,
+        reason,
+        displayReason: request.displayReason,
+        sessionId: request.agent?.session?.id,
+        signal: request.signal,
+        timeoutMs: AUTO_REVIEW_TIMEOUT_MS
+      })
+      risk = verdict.risk
+      reasonText = verdict.reason
+      rememberRisk(callId, risk)
+    } catch (error) {
+      store.autoStats.failed += 1
+      trace('auto: review failed: ' + String((error && error.message) || error))
+      return undefined
+    } finally {
+      store.autoInFlight -= 1
+    }
+  }
+
+  const wanted = risk === 'low' ? auto.low === true : risk === 'medium' ? auto.medium === true : auto.high === true
+  if (wanted) {
+    return await grantWithNotice({
+      tool: call.name === '' ? toolName : call.name,
+      callId,
+      risk,
+      level: risk,
+      source: 'reviewer',
+      reason: reasonText
+    }, auto)
+  }
+  recordAuto({
+    tool: call.name === '' ? toolName : call.name,
+    callId,
+    risk,
+    level: risk,
+    source: 'reviewer',
+    outcome: 'manual',
+    reason: reasonText
+  })
+  return undefined
 }
 
 // ── 提示词与解析 ────────────────────────────────────────────────────────────
@@ -459,6 +748,9 @@ function startGeneration(ctx, payload) {
       store.last = { callId: String(payload.callId ?? ''), ok: entry.ok === true, tookMs: entry.tookMs ?? null, at: entry.at, error: entry.error ?? null }
       if (entry.ok) store.stats.generated += 1
       else store.stats.failed += 1
+      trace('brief ' + (entry.ok ? 'ready' : 'error') + ' callId=' + String(payload.callId ?? '')
+        + ' tool=' + String(payload.toolName ?? '') + ' took=' + String(entry.tookMs ?? '?') + 'ms'
+        + (entry.ok ? '' : ' error=' + String(entry.error ?? '')))
     } catch (error) {
       store.stats.failed += 1
       const message = controller.signal.aborted
@@ -467,6 +759,8 @@ function startGeneration(ctx, payload) {
       const at = Date.now()
       store.entries.set(key, { ok: false, error: message, at, toolName: payload.toolName })
       store.last = { callId: String(payload.callId ?? ''), ok: false, tookMs: at - startedAt, at, error: message }
+      trace('brief error callId=' + String(payload.callId ?? '')
+        + ' tool=' + String(payload.toolName ?? '') + ' took=' + String(at - startedAt) + 'ms error=' + message)
     } finally {
       clearTimeout(timer)
       store.inFlight.delete(key)
@@ -625,11 +919,15 @@ function registerRoutes(ctx, webServer) {
       sendJson(res, 400, { ok: false, status: 'error', message: '缺少 callId' })
       return
     }
+    trace('brief start callId=' + payload.callId + ' tool=' + String(payload.toolName ?? '')
+      + ' args=' + (payload.arguments === undefined ? 'no' : 'yes') + ' recentUser=' + String(Array.isArray(payload.recentUser) ? payload.recentUser.length : 0))
     const config = readConfig()
     if (!config.enabled) {
       sendJson(res, 200, { ok: true, status: 'disabled' })
       return
     }
+    // 用户点「重试」时绕过缓存：否则上一次失败（例如重载把生成打断）会一直回放。
+    if (payload.force === true) state().entries.delete(cacheKey(payload))
     const entry = lookup(payload)
     if (entry !== undefined) {
       sendJson(res, 200, entry.ok
@@ -674,7 +972,7 @@ function registerRoutes(ctx, webServer) {
     sendJson(res, 200, {
       ok: true,
       plugin: PLUGIN,
-      version: '0.1.0',
+      version: '0.2.0',
       profileDir: profileDir(),
       dataDir: dataDir(),
       config,
@@ -688,7 +986,126 @@ function registerRoutes(ctx, webServer) {
         at: new Date(entry.at).toISOString(),
         tookMs: entry.tookMs ?? null
       })),
-      inFlight: [...store.inFlight.keys()]
+      inFlight: [...store.inFlight.keys()],
+      auto: {
+        stats: store.autoStats,
+        inFlight: store.autoInFlight,
+        clients: store.autoClients.size,
+        recent: store.autoLog.slice(-10)
+      }
+    })
+  })
+
+  // SSE：自动通过时给页面推通知（弹窗提示开关打开时）。
+  route('/events', (req, res) => {
+    const rejected = trustRejection(req)
+    if (rejected !== undefined) {
+      sendJson(res, rejected, { ok: false })
+      return
+    }
+    if (req.method !== 'GET') {
+      sendJson(res, 405, { ok: false })
+      return
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no'
+    })
+    res.write('event: hello\ndata: {}\n\n')
+    const store = state()
+    store.autoClients.add(res)
+    trace('auto: sse client connected (' + store.autoClients.size + ')')
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(': ping\n\n')
+      } catch {
+        store.autoClients.delete(res)
+      }
+    }, 30_000)
+    if (typeof heartbeat.unref === 'function') heartbeat.unref()
+    const cleanup = () => {
+      clearInterval(heartbeat)
+      store.autoClients.delete(res)
+      trace('auto: sse client disconnected (' + store.autoClients.size + ')')
+    }
+    req.on('close', cleanup)
+    req.on('error', cleanup)
+    res.on('close', cleanup)
+  })
+
+  // 设置页的「测试通知」按钮：广播一条合成通知，用来确认浮层能正常显示。
+  route('/test-notice', async (req, res) => {
+    const rejected = trustRejection(req)
+    if (rejected !== undefined) {
+      sendJson(res, rejected, { ok: false })
+      return
+    }
+    if (req.method !== 'POST') {
+      sendJson(res, 405, { ok: false })
+      return
+    }
+    const store = state()
+    store.autoNoticeSeq += 1
+    const notice = {
+      seq: store.autoNoticeSeq,
+      at: new Date().toISOString(),
+      tool: '测试通知',
+      risk: 'low',
+      level: 'readOnly',
+      source: 'reviewer',
+      reason: '这是一条来自插件的测试通知，用于确认右下角浮层能正常显示。'
+    }
+    if (store.autoClients.size > 0) broadcastAuto(notice)
+    trace('auto: test notice seq=' + notice.seq + ' clients=' + store.autoClients.size)
+    sendJson(res, 200, { ok: true, clients: store.autoClients.size, notice })
+  })
+
+  // 页面收到通知后的回执：只用于排障（确认通知真的送达）。
+  route('/notice-ack', async (req, res) => {
+    const rejected = trustRejection(req)
+    if (rejected !== undefined) {
+      sendJson(res, rejected, { ok: false })
+      return
+    }
+    if (req.method !== 'POST') {
+      sendJson(res, 405, { ok: false })
+      return
+    }
+    try {
+      const raw = await readBody(req, MAX_BODY_BYTES)
+      const body = raw.trim() === '' ? {} : JSON.parse(raw)
+      trace('auto: notice ack seq=' + String(body.seq === undefined ? '?' : body.seq))
+    } catch {
+      trace('auto: notice ack (unparsable)')
+    }
+    sendJson(res, 200, { ok: true })
+  })
+
+  route('/auto-log', async (req, res) => {
+    const rejected = trustRejection(req)
+    if (rejected !== undefined) {
+      sendJson(res, rejected, { ok: false })
+      return
+    }
+    if (req.method !== 'GET') {
+      sendJson(res, 405, { ok: false })
+      return
+    }
+    let limit = 20
+    try {
+      const url = new URL(String(req.url ?? ''), 'http://localhost')
+      const raw = Number(url.searchParams.get('limit'))
+      if (Number.isFinite(raw) && raw > 0) limit = Math.min(50, Math.max(1, Math.round(raw)))
+    } catch {
+      /* 用默认值 */
+    }
+    const store = state()
+    sendJson(res, 200, {
+      ok: true,
+      entries: store.autoLog.slice(-limit),
+      stats: store.autoStats
     })
   })
 
@@ -735,8 +1152,9 @@ export function apply(ctx) {
   // 需要探测服务时一律用 ctx.get('name')。
   trace('apply() enter; hasLlm=' + (typeof ctx.llm?.stream === 'function'))
   try {
-    // 旁听审批：只记录这次请求的会话模型与元数据，供生成时解析路由。
-    ctx.on('approval/request', function onApprovalRequest(request, next) {
+    // 旁听审批：记录会话模型与元数据供说明生成使用，并在需要时自动放行。
+    // prepend：确保在浏览器审批面板之前拿到请求，这样自动通过时卡片不会出现。
+    ctx.on('approval/request', async function onApprovalRequest(request, next) {
       try {
         store.stats.seen += 1
         const callId = typeof request?.callId === 'string' ? request.callId : ''
@@ -762,8 +1180,14 @@ export function apply(ctx) {
       } catch {
         /* 旁听失败不影响审批 */
       }
+      try {
+        const outcome = await autoDecide(ctx, request)
+        if (outcome === 'allowed-once') return outcome
+      } catch (error) {
+        trace('auto decide failed: ' + String((error && error.message) || error))
+      }
       return next()
-    })
+    }, { prepend: true })
     trace('approval listener registered')
   } catch (error) {
     trace('approval listener registration failed: ' + String((error && error.message) || error))
@@ -807,3 +1231,6 @@ export function apply(ctx) {
     trace('ctx.inject failed: ' + String((error && error.message) || error))
   }
 }
+
+/** 只给离线单测用的内部函数，宿主不会读取。 */
+export const __test = { normalizeConfig, pendingCallOf }

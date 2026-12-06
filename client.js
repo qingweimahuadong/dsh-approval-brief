@@ -15,11 +15,14 @@ window.__ModuleLoader__.load({
   id: 'dsh-approval-brief',
   factory: (require) => {
     const React = require('react')
+    const { createPortal } = require('react-dom')
     const h = React.createElement
 
     const ROUTE = '/approval-brief'
     const POLL_INTERVAL_MS = 500
     const POLL_LIMIT = 90 // 45s，与宿主 45s 时限对齐
+    const START_RETRIES = 4 // 宿主重载/插件启停的窗口内，/start 可能短暂 404
+    const START_RETRY_DELAY_MS = 600
     const TEST_POLL_LIMIT = 60
     const MAX_CODE_CHARS = 8000
     const MAX_CODE_LINES = 120
@@ -41,6 +44,8 @@ window.__ModuleLoader__.load({
       riskHigh: '高',
       confidenceMedium: '（意图为推断）',
       noDetail: '这条授权请求没有携带可展示的调用详情。',
+      hostUnavailable: '连不上插件宿主（可能正在重载或已停用），稍后可点“重试”',
+      retry: '重试',
       settingsTitle: '审批解释',
       settingsIntro: '审批弹窗出现时，用一个模型生成说明。说明只显示在审批卡片里，不写入会话，也不改变父代理的上下文。',
       enabledLabel: '启用审批解释',
@@ -74,7 +79,210 @@ window.__ModuleLoader__.load({
       saved: '已保存',
       saveFailed: '保存失败',
       loading: '读取中…',
-      loadFailed: '读取配置失败'
+      loadFailed: '读取配置失败',
+      autoTitle: '自动审批（危险）',
+      autoIntro: '命中下面的开关时，审批卡片不再出现，操作直接执行；任何不确定都会退回人工审批。',
+      autoMaster: '启用自动审批',
+      autoHighWarn: '⚠ 开启高风险后，敏感数据外发、改凭据这类操作也会直接执行，没有任何人工确认。',
+      autoReadOnlyLabel: '只读 / 查询（只看不动）',
+      autoReadOnlyHint: '读文件、看图、搜索、查看目录内容（ls/dir）、会话检索、网页查询、列插件清单，以及能证明只读的 shell 命令（cat、Get-Content、git status 等）。',
+      autoLowLabel: '低风险（会动但可回滚）',
+      autoLowHint: '项目内新建/编辑文件、格式化/lint/测试/构建、非破坏性 git（add/commit/branch/stash）、清理本会话自己创建的对象。由评审模型判定。',
+      autoMediumLabel: '中风险',
+      autoMediumHint: '删除/覆盖既有文件、force push/改写历史、生产环境读写/部署、对外发送、改权限或系统设置。由评审模型判定。',
+      autoHighLabel: '高风险（强烈不建议）',
+      autoHighHint: '敏感数据外发、改凭据、把敏感文件移出工作区。DSH 自带 Auto review 对高风险是硬拒绝。由评审模型判定。',
+      autoLogTitle: '最近自动审批记录',
+      autoLogEmpty: '还没有自动审批记录。',
+      autoLogRefresh: '刷新',
+      autoOutcomeAllowed: '已自动通过',
+      autoOutcomeManual: '交回人工',
+      autoRiskLabel: { low: '低风险', medium: '中风险', high: '高风险' },
+      autoSourceLabel: { 'readonly-tool': '只读工具', 'readonly-shell': '只读命令', reviewer: '评审模型' },
+      autoShowLabel: '弹窗提示',
+      autoShowHint: '开启后自动通过仍会显示网页右下角的通知（插件自己的浮层，不是原生审批卡）；关闭则静默放行。',
+      autoShowDisabled: '先开启这一级的自动通过',
+      autoAllowLabel: '自动通过',
+      confirmMediumTitle: '开启中风险自动审批？',
+      confirmMediumWarn: '中风险操作包括删除/覆盖既有文件、force push、生产环境读写、对外发送、修改权限或系统设置。开启后，这些操作会由模型判断后自动放行，不再等待你手动确认。',
+      confirmHighTitle: '开启高风险自动审批？（强烈不建议）',
+      confirmHighWarn: '高风险包括把密钥、凭据、隐私数据发到外部，修改凭据存储，把敏感文件移出工作区。开启后，这类操作可能直接执行，没有任何人工确认。DSH 自带的 Auto review 对高风险是硬拒绝。',
+      confirmDisclaimerOpen: '展开免责声明',
+      confirmDisclaimerClose: '收起免责声明',
+      confirmAckLabel: '我已阅读免责说明，自愿承担风险。',
+      confirmAckError: '请先勾选「我已阅读免责说明，自愿承担风险」',
+      confirmCancel: '取消',
+      confirmSubmit: '二次确认',
+      noticeTitle: '已自动通过',
+      noticeDismiss: '关闭通知',
+      noticeCountdown: '{n} 秒后关闭',
+      noticeLevel: { readOnly: '只读/查询', low: '低风险', medium: '中风险', high: '高风险' },
+      autoTestNotice: '发一条测试通知',
+      autoTestNoticeNoClient: '没有在线页面，刷新后重试',
+      autoTestNoticeFailed: '发送失败',
+      autoTestNoticeSent: '已发送，注意右下角'
+    }
+
+    // ── 免责声明（长文折叠；勾选框二次确认）────────────────────────────────
+
+    const DISCLAIMER_PREVIEW = '本功能由模型判断风险并自动放行权限请求，判断可能出错；开启后命中等级的操作将直接执行，可能造成数据丢失或泄露。'
+
+    const DISCLAIMER_TEXT = [
+      '本功能由模型判断风险并自动放行权限请求，判断可能出错（漏判、误判，或被工具参数中的提示注入影响）。',
+      '开启后，命中等级的操作将不再等待你手动确认，可能直接执行删除、覆盖、对外发送、修改系统权限等操作。',
+      '请自行评估风险，只在你信任当前任务与当前模型时开启。所有自动通过都会写入本地审计日志（auto-approve.log）；你随时可以关闭开关恢复人工审批。',
+      '由此产生的数据丢失、泄露或其他后果由使用者自行承担，插件作者不提供任何担保。'
+    ].join('\n')
+
+    // ── 自动通过通知（SSE → 右下角浮层，直接用 DOM 渲染）──────────────────
+    // 不依赖 React 槽位：只要客户端模块加载、EventSource 连上，通知就一定可见。
+
+    let noticeLayer = null
+    const activeNotices = new Map()
+    const noticeTimers = new Map()
+    const NOTICE_DURATION_MS = 12_000
+
+    function ensureNoticeLayer() {
+      if (noticeLayer !== null && noticeLayer.isConnected === true) return noticeLayer
+      noticeLayer = document.createElement('div')
+      noticeLayer.dataset.approvalBriefNotices = '1'
+      Object.assign(noticeLayer.style, {
+        position: 'fixed',
+        right: '18px',
+        bottom: '18px',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '8px',
+        zIndex: '2147483646',
+        maxWidth: '340px'
+      })
+      document.body.appendChild(noticeLayer)
+      return noticeLayer
+    }
+
+    function removeNotice(seq) {
+      const card = activeNotices.get(seq)
+      const timer = noticeTimers.get(seq)
+      if (timer !== undefined) {
+        try { window.clearInterval(timer) } catch { /* 已清理 */ }
+        noticeTimers.delete(seq)
+      }
+      if (card === undefined) return
+      activeNotices.delete(seq)
+      try { card.remove() } catch { /* 已移除 */ }
+    }
+
+    function renderNotice(notice) {
+      if (notice === null || typeof notice !== 'object' || typeof document === 'undefined') return
+      const seq = typeof notice.seq === 'number' ? notice.seq : Date.now()
+      if (activeNotices.has(seq)) return
+      const layer = ensureNoticeLayer()
+      const card = document.createElement('div')
+      Object.assign(card.style, {
+        background: 'var(--dsw-alias-bg-layer-1, #fff)',
+        color: 'var(--dsw-alias-label-primary, #111)',
+        border: '1px solid var(--dsw-alias-border-l2, rgba(0,0,0,.15))',
+        borderRadius: '10px',
+        padding: '10px 12px',
+        boxShadow: '0 10px 30px rgba(0,0,0,.18)',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '4px',
+        fontSize: '12px',
+        lineHeight: '18px',
+        fontFamily: 'var(--dsw-font-family, inherit)'
+      })
+      const head = document.createElement('div')
+      Object.assign(head.style, { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' })
+      const title = document.createElement('span')
+      title.textContent = TEXT.noticeTitle
+      Object.assign(title.style, { fontWeight: '600', color: 'var(--dsw-alias-state-error-primary, #b42318)' })
+      const close = document.createElement('button')
+      close.type = 'button'
+      close.textContent = '×'
+      close.title = TEXT.noticeDismiss
+      Object.assign(close.style, {
+        background: 'transparent',
+        border: 'none',
+        cursor: 'pointer',
+        color: 'var(--dsw-alias-label-tertiary, #888)',
+        fontSize: '16px',
+        lineHeight: '1',
+        padding: '0 2px'
+      })
+      close.addEventListener('click', () => removeNotice(seq))
+      head.append(title, close)
+
+      const row = document.createElement('div')
+      const levelLabel = (TEXT.noticeLevel && TEXT.noticeLevel[notice.level]) || String(notice.level === undefined ? '' : notice.level)
+      const sourceLabel = (TEXT.autoSourceLabel && TEXT.autoSourceLabel[notice.source]) || String(notice.source === undefined ? '' : notice.source)
+      row.textContent = [String(notice.tool === undefined ? '' : notice.tool), levelLabel, sourceLabel].join(' · ')
+      Object.assign(row.style, { color: 'var(--dsw-alias-label-secondary, #666)' })
+      card.append(head, row)
+
+      if (typeof notice.reason === 'string' && notice.reason !== '') {
+        const reason = document.createElement('div')
+        reason.textContent = notice.reason
+        Object.assign(reason.style, { color: 'var(--dsw-alias-label-tertiary, #888)', whiteSpace: 'pre-wrap' })
+        card.append(reason)
+      }
+
+      const countdown = document.createElement('div')
+      Object.assign(countdown.style, {
+        color: 'var(--dsw-alias-label-tertiary, #888)',
+        fontSize: '11px'
+      })
+      let remain = Math.max(1, Math.round(NOTICE_DURATION_MS / 1000))
+      countdown.textContent = TEXT.noticeCountdown.replace('{n}', String(remain))
+      card.append(countdown)
+
+      layer.appendChild(card)
+      activeNotices.set(seq, card)
+      while (activeNotices.size > 3) {
+        const oldest = activeNotices.keys().next()
+        if (oldest.done === true) break
+        removeNotice(oldest.value)
+      }
+      if (typeof window !== 'undefined') {
+        const timer = window.setInterval(() => {
+          remain -= 1
+          if (remain <= 0) {
+            removeNotice(seq)
+            return
+          }
+          countdown.textContent = TEXT.noticeCountdown.replace('{n}', String(remain))
+        }, 1000)
+        noticeTimers.set(seq, timer)
+      }
+    }
+
+    let autoEvents = null
+    function startAutoEvents() {
+      if (typeof window === 'undefined' || typeof window.EventSource !== 'function') return
+      if (autoEvents !== null) return
+      try {
+        autoEvents = new window.EventSource(ROUTE + '/events')
+        autoEvents.addEventListener('auto', (event) => {
+          let data = null
+          try { data = JSON.parse(event.data) } catch { data = null }
+          if (data === null || typeof data !== 'object') return
+          renderNotice(data)
+          // 回执只用于宿主排障：确认这条通知真的送达了页面。
+          try {
+            void fetch(ROUTE + '/notice-ack', {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ seq: data.seq })
+            })
+          } catch {
+            /* 回执失败不影响通知 */
+          }
+        })
+      } catch (error) {
+        console.error(LOG_PREFIX + ' 通知流连接失败:', error)
+        autoEvents = null
+      }
     }
 
     // ── 会话快照：取实参与最近的用户指令 ───────────────────────────────────
@@ -205,7 +413,7 @@ window.__ModuleLoader__.load({
 
     // ── 拉取说明 ────────────────────────────────────────────────────────────
 
-    function useAnnotation(callId, payloadRef) {
+    function useAnnotation(callId, payloadRef, attempt) {
       const [view, setView] = React.useState({ status: 'idle' })
       React.useEffect(() => {
         if (callId === undefined || callId === null || callId === '') {
@@ -216,8 +424,13 @@ window.__ModuleLoader__.load({
         let live = true
         setView({ status: 'pending' })
 
+        const hostUnavailable = () => {
+          if (live) setView({ status: 'error', message: TEXT.hostUnavailable })
+        }
+
         const poll = async () => {
-          for (let attempt = 0; attempt < POLL_LIMIT; attempt += 1) {
+          let failures = 0
+          for (let attemptIndex = 0; attemptIndex < POLL_LIMIT; attemptIndex += 1) {
             if (controller.signal.aborted) return null
             try {
               const response = await fetch(ROUTE + '/explain?call=' + encodeURIComponent(String(callId)), {
@@ -225,18 +438,27 @@ window.__ModuleLoader__.load({
                 headers: { accept: 'application/json' },
                 signal: controller.signal
               })
-              const payload = await response.json()
-              if (!live) return null
-              if (payload.status === 'ready') {
-                setView({ status: 'ready', annotation: payload.annotation })
-                return null
-              }
-              if (payload.status === 'error') {
-                setView({ status: 'error', message: String(payload.message ?? '') })
-                return null
+              if (!response.ok) {
+                failures += 1
+              } else {
+                failures = 0
+                const payload = await response.json()
+                if (!live) return null
+                if (payload.status === 'ready') {
+                  setView({ status: 'ready', annotation: payload.annotation })
+                  return null
+                }
+                if (payload.status === 'error') {
+                  setView({ status: 'error', message: String(payload.message ?? '') })
+                  return null
+                }
               }
             } catch {
-              /* 网络抖动：继续轮询 */
+              failures += 1
+            }
+            if (failures >= 10) {
+              hostUnavailable()
+              return null
             }
             await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS))
           }
@@ -244,17 +466,39 @@ window.__ModuleLoader__.load({
           return null
         }
 
+        const startWithRetry = async () => {
+          let lastError = null
+          for (let attemptIndex = 0; attemptIndex < START_RETRIES; attemptIndex += 1) {
+            if (controller.signal.aborted) return null
+            try {
+              const response = await fetch(ROUTE + '/start', {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: { 'content-type': 'application/json', accept: 'application/json' },
+                body: JSON.stringify({ callId, force: attempt > 0, ...payloadRef.current }),
+                signal: controller.signal
+              })
+              if (!response.ok) {
+                let detail = null
+                try { detail = await response.json() } catch { detail = null }
+                if (detail !== null && typeof detail === 'object' && detail.status === 'error') return detail
+                throw new Error('HTTP ' + String(response.status))
+              }
+              return await response.json()
+            } catch (error) {
+              lastError = error
+              if (attemptIndex + 1 < START_RETRIES) {
+                await new Promise((resolve) => setTimeout(resolve, START_RETRY_DELAY_MS))
+              }
+            }
+          }
+          throw lastError ?? new Error('start failed')
+        }
+
         const run = async () => {
           try {
-            const response = await fetch(ROUTE + '/start', {
-              method: 'POST',
-              credentials: 'same-origin',
-              headers: { 'content-type': 'application/json', accept: 'application/json' },
-              body: JSON.stringify({ callId, ...payloadRef.current }),
-              signal: controller.signal
-            })
-            const started = await response.json()
-            if (!live) return
+            const started = await startWithRetry()
+            if (!live || started === null) return
             if (started.status === 'disabled') {
               setView({ status: 'disabled' })
               return
@@ -269,7 +513,7 @@ window.__ModuleLoader__.load({
             }
             await poll()
           } catch {
-            if (live) setView({ status: 'error', message: '无法连接宿主（插件未加载？）' })
+            hostUnavailable()
           }
         }
         run()
@@ -277,7 +521,7 @@ window.__ModuleLoader__.load({
           live = false
           controller.abort()
         }
-      }, [callId])
+      }, [callId, attempt])
       return view
     }
 
@@ -323,6 +567,38 @@ window.__ModuleLoader__.load({
 .dsab-advanced[open] summary::before{content:'▾'}
 .dsab-advancedBody{display:flex;flex-direction:column;gap:8px;padding:8px 0 4px}
 .dsab-testResult{border:1px solid var(--dsw-alias-border-l1);border-radius:8px;padding:8px 10px;display:flex;flex-direction:column;gap:6px}
+.dsab-auto{border:1px solid var(--dsw-alias-state-error-primary);border-radius:8px;padding:10px 12px;display:flex;flex-direction:column;gap:8px;background:var(--dsw-alias-bg-base)}
+.dsab-autoHead{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.dsab-autoTitle{font-size:13px;font-weight:600;color:var(--dsw-alias-state-error-primary)}
+.dsab-autoWarn{font-size:12px;line-height:18px;color:var(--dsw-alias-state-error-primary)}
+.dsab-autoRow{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:6px 0;border-top:1px solid var(--dsw-alias-border-l1)}
+.dsab-autoRow:first-of-type{border-top:none}
+.dsab-autoText{display:flex;flex-direction:column;gap:2px;min-width:0}
+.dsab-autoLog{display:flex;flex-direction:column;gap:4px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);max-height:180px;overflow:auto;border:1px solid var(--dsw-alias-border-l1);border-radius:6px;padding:6px 8px}
+.dsab-autoLogRow{display:flex;gap:8px;flex-wrap:wrap}
+.dsab-autoLogRow[data-outcome=allowed]{color:var(--dsw-alias-state-error-primary)}
+.dsab-autoSwitches{display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:flex-end}
+.dsab-modalMask{position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;z-index:2147483647}
+.dsab-modal{width:min(520px,calc(100vw - 40px));max-height:calc(100vh - 80px);overflow:auto;background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary);border:1px solid var(--dsw-alias-border-l2);border-radius:12px;padding:16px 18px;display:flex;flex-direction:column;gap:10px;box-shadow:0 18px 50px rgba(0,0,0,.28);font-family:inherit;font-size:13px}
+.dsab-modalTitle{font-size:15px;font-weight:600}
+.dsab-modalWarn{font-size:13px;line-height:20px;color:var(--dsw-alias-state-error-primary)}
+.dsab-disclaimer{font-size:12px;line-height:19px;white-space:pre-wrap;color:var(--dsw-alias-label-secondary);border:1px solid var(--dsw-alias-border-l1);border-radius:8px;padding:8px 10px;background:var(--dsw-alias-bg-layer-2)}
+.dsab-ackRow{display:flex;align-items:center;gap:8px;font-size:13px;line-height:20px;cursor:pointer;border-radius:8px;padding:4px 6px;border:1px solid transparent}
+.dsab-ackRow[data-error="1"]{border-color:var(--dsw-alias-state-error-primary)}
+.dsab-shake{animation:dsab-shake .45s ease-in-out}
+@keyframes dsab-shake{0%,100%{transform:translateX(0)}20%{transform:translateX(-6px)}40%{transform:translateX(6px)}60%{transform:translateX(-4px)}80%{transform:translateX(4px)}}
+@media (prefers-reduced-motion: reduce){.dsab-shake{animation:none}}
+.dsab-ackError{font-size:12px;line-height:18px;color:var(--dsw-alias-state-error-primary)}
+.dsab-modalActions{display:flex;justify-content:flex-end;gap:8px;margin-top:4px}
+.dsab-btnPrimary{background:var(--dsw-alias-state-error-primary);border-color:var(--dsw-alias-state-error-primary);color:#fff}
+.dsab-btnPrimary:hover{filter:brightness(1.05)}
+.dsab-noticeWrap{position:fixed;right:18px;bottom:18px;display:flex;flex-direction:column;gap:8px;z-index:2147483646;max-width:340px}
+.dsab-notice{background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary);border:1px solid var(--dsw-alias-border-l2);border-radius:10px;padding:10px 12px;box-shadow:0 10px 30px rgba(0,0,0,.18);display:flex;flex-direction:column;gap:4px;font-size:12px;line-height:18px}
+.dsab-noticeHead{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.dsab-noticeTitle{font-size:12px;font-weight:600;color:var(--dsw-alias-state-error-primary)}
+.dsab-noticeClose{background:0 0;border:none;color:var(--dsw-alias-label-tertiary);font-size:16px;line-height:1;cursor:pointer;padding:0 2px}
+.dsab-noticeRow{color:var(--dsw-alias-label-secondary)}
+.dsab-noticeReason{color:var(--dsw-alias-label-tertiary);white-space:pre-wrap}
 `
 
     function Styles() {
@@ -386,6 +662,7 @@ window.__ModuleLoader__.load({
      * @param props.useChat - 会话快照选择器（session 作用域座位提供）。
      */
     function ApprovalBriefDetail({ callId, useChat }) {
+      const [attempt, setAttempt] = React.useState(0)
       const correlation = typeof useChat === 'function'
         ? useChat((snapshot) => correlate(snapshot, callId), sameCorrelation)
         : null
@@ -395,7 +672,7 @@ window.__ModuleLoader__.load({
         arguments: correlation?.arguments,
         recentUser: correlation?.recentUser ?? []
       }
-      const view = useAnnotation(callId, payloadRef)
+      const view = useAnnotation(callId, payloadRef, attempt)
       const code = clipCode(correlation?.argumentsJson ?? '')
 
       const body = []
@@ -405,6 +682,12 @@ window.__ModuleLoader__.load({
         body.push(h('div', { className: 'dsab-note', key: 'disabled' }, TEXT.disabled))
       } else if (view.status === 'error') {
         body.push(h('div', { className: 'dsab-note', key: 'error' }, TEXT.failed + '：' + (view.message ?? '未知原因')))
+        body.push(h('button', {
+          type: 'button',
+          className: 'dsab-btn',
+          key: 'retry',
+          onClick: () => setAttempt((value) => value + 1)
+        }, TEXT.retry))
       } else if (view.status === 'ready') {
         body.push(renderAnnotation(view.annotation, { key: 'card' }))
       }
@@ -427,6 +710,13 @@ window.__ModuleLoader__.load({
       const [status, setStatus] = React.useState('')
       const [busy, setBusy] = React.useState(false)
       const [test, setTest] = React.useState({ status: 'idle' })
+      const [autoLog, setAutoLog] = React.useState({ entries: [], stats: null })
+      const [confirmLevel, setConfirmLevel] = React.useState(null)
+      const [ackChecked, setAckChecked] = React.useState(false)
+      const [ackError, setAckError] = React.useState('')
+      const [shake, setShake] = React.useState(false)
+      const [disclaimerOpen, setDisclaimerOpen] = React.useState(false)
+      const [noticeTest, setNoticeTest] = React.useState('')
 
       const loadAll = React.useCallback(async (live) => {
         try {
@@ -457,6 +747,18 @@ window.__ModuleLoader__.load({
           if (live()) setEffective(effectivePayload)
         } catch {
           /* 显示不了“当前生效”不影响保存 */
+        }
+        try {
+          const logResponse = await fetch(ROUTE + '/auto-log?limit=20', { credentials: 'same-origin', headers: { accept: 'application/json' } })
+          const logPayload = await logResponse.json()
+          if (live()) {
+            setAutoLog({
+              entries: Array.isArray(logPayload.entries) ? logPayload.entries : [],
+              stats: logPayload.stats ?? null
+            })
+          }
+        } catch {
+          /* 记录读不到不影响其它设置 */
         }
       }, [])
 
@@ -501,6 +803,13 @@ window.__ModuleLoader__.load({
         const next = { ...(config ?? {}), ...patch }
         setConfig(next)
         persist(next)
+      }
+
+      /** auto 是嵌套对象：按字段合并，别把其它开关一起重置。 */
+      const updateAuto = (key, value) => {
+        const current = config ?? {}
+        const auto = current.auto !== null && typeof current.auto === 'object' ? current.auto : {}
+        update({ auto: { ...auto, [key]: value } })
       }
 
       const runTest = async () => {
@@ -552,6 +861,85 @@ window.__ModuleLoader__.load({
       const effectiveText = route.provider === '' || route.model === ''
         ? sourceLabel
         : route.provider + ' / ' + route.model + '（' + sourceLabel + '）'
+
+      const auto = config.auto !== null && typeof config.auto === 'object'
+        ? {
+            enabled: false,
+            readOnly: false,
+            low: false,
+            medium: false,
+            high: false,
+            showReadOnly: true,
+            showLow: true,
+            showMedium: true,
+            showHigh: true,
+            disclaimerAcknowledged: false,
+            ...config.auto
+          }
+        : {
+            enabled: false,
+            readOnly: false,
+            low: false,
+            medium: false,
+            high: false,
+            showReadOnly: true,
+            showLow: true,
+            showMedium: true,
+            showHigh: true,
+            disclaimerAcknowledged: false
+          }
+      const autoRows = [
+        ['readOnly', TEXT.autoReadOnlyLabel, TEXT.autoReadOnlyHint],
+        ['low', TEXT.autoLowLabel, TEXT.autoLowHint],
+        ['medium', TEXT.autoMediumLabel, TEXT.autoMediumHint],
+        ['high', TEXT.autoHighLabel, TEXT.autoHighHint]
+      ]
+      const showKeyOf = (level) => level === 'readOnly' ? 'showReadOnly'
+        : level === 'low' ? 'showLow'
+        : level === 'medium' ? 'showMedium'
+        : 'showHigh'
+
+      /** 中/高先开确认窗，确认后才真正保存。 */
+      const toggleAuto = (level, value) => {
+        if (value === true && (level === 'medium' || level === 'high') && auto[level] !== true) {
+          setConfirmLevel(level)
+          setAckChecked(auto.disclaimerAcknowledged === true)
+          setAckError('')
+          setShake(false)
+          setDisclaimerOpen(false)
+          return
+        }
+        updateAuto(level, value)
+      }
+
+      const submitConfirm = () => {
+        if (confirmLevel === null) return
+        if (ackChecked !== true) {
+          setAckError(TEXT.confirmAckError)
+          setShake(true)
+          if (typeof window !== 'undefined') window.setTimeout(() => setShake(false), 600)
+          return
+        }
+        update({ auto: { ...auto, [confirmLevel]: true, disclaimerAcknowledged: true } })
+        setConfirmLevel(null)
+        setAckError('')
+      }
+
+      const sendTestNotice = async () => {
+        try {
+          const response = await fetch(ROUTE + '/test-notice', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { accept: 'application/json' }
+          })
+          const payload = await response.json()
+          const clients = Number(payload.clients)
+          if (Number.isFinite(clients) && clients > 0) setNoticeTest(TEXT.autoTestNoticeSent)
+          else setNoticeTest(TEXT.autoTestNoticeNoClient)
+        } catch {
+          setNoticeTest(TEXT.autoTestNoticeFailed)
+        }
+      }
 
       return h('div', { className: 'dsab-settings' },
         h(Styles, { key: 'styles' }),
@@ -625,6 +1013,70 @@ window.__ModuleLoader__.load({
             h('option', { value: 'low' }, 'low'),
             h('option', { value: 'high' }, 'high'),
             h('option', { value: 'max' }, 'max'))),
+        h('div', { className: 'dsab-field', key: 'auto' },
+          h('div', { className: 'dsab-fieldHead' },
+            h('span', { className: 'dsab-autoTitle' }, TEXT.autoTitle),
+            h('label', { className: 'dsab-switch' },
+              h('input', {
+                type: 'checkbox',
+                checked: auto.enabled === true,
+                onChange: (event) => updateAuto('enabled', event.target.checked)
+              }),
+              h('span', null, auto.enabled === true ? '开' : '关'))),
+          h('div', { className: 'dsab-hint' }, TEXT.autoIntro),
+          auto.enabled === true ? h('div', { className: 'dsab-autoWarn' }, TEXT.autoHighWarn) : null,
+          h('div', { className: 'dsab-actions' },
+            h('button', {
+              type: 'button',
+              className: 'dsab-btn',
+              onClick: sendTestNotice
+            }, TEXT.autoTestNotice),
+            noticeTest === '' ? null : h('span', { className: 'dsab-status' }, noticeTest)),
+          h('div', { className: 'dsab-auto' },
+            autoRows.map(([key, label, hint]) => h('div', { className: 'dsab-autoRow', key },
+              h('div', { className: 'dsab-autoText' },
+                h('span', { className: 'dsab-fieldLabel' }, label),
+                h('span', { className: 'dsab-hint' }, hint)),
+              h('div', { className: 'dsab-autoSwitches' },
+                h('label', { className: 'dsab-switch' },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: auto[key] === true,
+                    disabled: auto.enabled !== true,
+                    onChange: (event) => toggleAuto(key, event.target.checked)
+                  }),
+                  h('span', null, TEXT.autoAllowLabel)),
+                h('label', {
+                  className: 'dsab-switch',
+                  title: auto[key] === true ? TEXT.autoShowHint : TEXT.autoShowDisabled
+                },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: auto[showKeyOf(key)] === true,
+                    disabled: auto.enabled !== true || auto[key] !== true,
+                    onChange: (event) => updateAuto(showKeyOf(key), event.target.checked)
+                  }),
+                  h('span', null, TEXT.autoShowLabel))))),
+            h('div', { className: 'dsab-fieldHead' },
+              h('span', { className: 'dsab-fieldLabel' }, TEXT.autoLogTitle),
+              h('button', {
+                type: 'button',
+                className: 'dsab-btn',
+                onClick: () => { void loadAll(() => true) }
+              }, TEXT.autoLogRefresh)),
+            autoLog.entries.length === 0
+              ? h('div', { className: 'dsab-hint' }, TEXT.autoLogEmpty)
+              : h('div', { className: 'dsab-autoLog' },
+                autoLog.entries.slice().reverse().map((entry, index) => h('div', {
+                  className: 'dsab-autoLogRow',
+                  key: 'auto-' + index,
+                  'data-outcome': entry.outcome
+                },
+                  h('span', null, typeof entry.at === 'string' ? entry.at.slice(11, 19) : ''),
+                  h('span', null, String(entry.tool ?? '')),
+                  h('span', null, (TEXT.autoRiskLabel && TEXT.autoRiskLabel[entry.risk]) ?? String(entry.risk ?? '')),
+                  h('span', null, (TEXT.autoSourceLabel && TEXT.autoSourceLabel[entry.source]) ?? String(entry.source ?? '')),
+                  h('span', null, entry.outcome === 'allowed' ? TEXT.autoOutcomeAllowed : TEXT.autoOutcomeManual)))))),
         h('div', { className: 'dsab-field', key: 'test' },
           h('div', { className: 'dsab-fieldHead' },
             h('span', { className: 'dsab-fieldLabel' }, '验证')),
@@ -635,7 +1087,42 @@ window.__ModuleLoader__.load({
           test.status === 'ready' ? renderAnnotation(test.annotation, { className: 'dsab-testResult', key: 'testResult' }) : null),
         h('div', { className: 'dsab-actions', key: 'actions' },
           busy ? h('span', { className: 'dsab-status' }, '保存中…') : null,
-          status === '' ? null : h('span', { className: 'dsab-status' }, status)))
+          status === '' ? null : h('span', { className: 'dsab-status' }, status)),
+        confirmLevel === null ? null : createPortal(h('div', { className: 'dsab-modalMask', key: 'confirm-mask' },
+          h('div', { className: 'dsab-modal' },
+            h('div', { className: 'dsab-modalTitle' }, confirmLevel === 'high' ? TEXT.confirmHighTitle : TEXT.confirmMediumTitle),
+            h('div', { className: 'dsab-modalWarn' }, confirmLevel === 'high' ? TEXT.confirmHighWarn : TEXT.confirmMediumWarn),
+            h('button', {
+              type: 'button',
+              className: 'dsab-btn',
+              onClick: () => setDisclaimerOpen((was) => !was)
+            }, disclaimerOpen ? TEXT.confirmDisclaimerClose : TEXT.confirmDisclaimerOpen),
+            h('div', { className: 'dsab-disclaimer' }, disclaimerOpen ? DISCLAIMER_TEXT : DISCLAIMER_PREVIEW),
+            h('label', {
+              className: 'dsab-ackRow' + (shake ? ' dsab-shake' : ''),
+              'data-error': ackError === '' ? '0' : '1'
+            },
+              h('input', {
+                type: 'checkbox',
+                checked: ackChecked,
+                onChange: (event) => {
+                  setAckChecked(event.target.checked)
+                  if (event.target.checked) setAckError('')
+                }
+              }),
+              h('span', null, TEXT.confirmAckLabel)),
+            ackError === '' ? null : h('div', { className: 'dsab-ackError' }, ackError),
+            h('div', { className: 'dsab-modalActions' },
+              h('button', {
+                type: 'button',
+                className: 'dsab-btn',
+                onClick: () => { setConfirmLevel(null); setAckError('') }
+              }, TEXT.confirmCancel),
+              h('button', {
+                type: 'button',
+                className: 'dsab-btn dsab-btnPrimary',
+                onClick: submitConfirm
+              }, TEXT.confirmSubmit)))), document.body))
     }
 
     // ── 注册 ────────────────────────────────────────────────────────────────
@@ -668,6 +1155,17 @@ window.__ModuleLoader__.load({
         install(ctx, 'settings.section', { id: 'approval-brief', order: 90, label: () => TEXT.settingsTitle }, SettingsPage, 'approval-brief: settings section')
       } catch (error) {
         console.error(LOG_PREFIX + ' 安装失败（降级为无说明）:', error)
+      }
+      startAutoEvents()
+      try {
+        ctx.effect(() => () => {
+          if (autoEvents !== null) {
+            try { autoEvents.close() } catch { /* 已关 */ }
+            autoEvents = null
+          }
+        }, 'approval-brief: auto events')
+      } catch (error) {
+        console.error(LOG_PREFIX + ' 通知流清理注册失败:', error)
       }
     }
 
