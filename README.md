@@ -70,6 +70,7 @@ Restart DSH, then refresh the page.
 
 - **Enable**: master switch;
 - **Mode**: full / brief;
+- **Language**: Chinese / English; the brief body and the card labels use the selected language;
 - **Model**: defaults to "follow the current session model"; the dropdown is populated from the same host catalog the composer's model menu uses, and a selection applies immediately;
 - **Test once**: generates a sample brief inline — no approval card, no session impact.
 

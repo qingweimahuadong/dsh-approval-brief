@@ -48,6 +48,10 @@ window.__ModuleLoader__.load({
       modeFull: '完整（做什么 / 为什么 / 风险 / 后果 / 建议）',
       modeBrief: '简洁（只讲风险与后果，另保留一行建议）',
       modeHint: '简洁模式生成更快、卡片更短；命令行在两种模式下都会显示。',
+      languageLabel: '解释语言',
+      languageZh: '中文',
+      languageEn: 'English',
+      languageHint: '说明正文（以及卡片上的标题）使用所选语言；只影响生成与展示，不影响其他设置。',
       effectiveLabel: '当前生效',
       sourceConfig: '手动指定',
       sourceSession: '跟随当前会话',
@@ -325,7 +329,23 @@ window.__ModuleLoader__.load({
       return h('style', { key: 'dsab-styles' }, CSS)
     }
 
-    const RISK_LABEL = { low: TEXT.riskLow, medium: TEXT.riskMedium, high: TEXT.riskHigh }
+    /** 卡片内的标签：跟随解释语言，避免中文说明配英文标签或反之。 */
+    const CARD_TEXT = {
+      zh: {
+        command: '即将执行', what: '做什么', why: '为什么要这个权限', risk: '风险',
+        riskReason: '判定理由', consequences: '后果', advice: '建议',
+        riskLow: '低', riskMedium: '中', riskHigh: '高', confidenceMedium: '（意图为推断）'
+      },
+      en: {
+        command: 'About to run', what: 'What it does', why: 'Why this permission', risk: 'Risk',
+        riskReason: 'Why this level', consequences: 'Consequences', advice: 'Recommendation',
+        riskLow: 'low', riskMedium: 'medium', riskHigh: 'high', confidenceMedium: '(intent inferred)'
+      }
+    }
+
+    function cardText(annotation) {
+      return CARD_TEXT[annotation !== null && annotation !== undefined && annotation.language === 'en' ? 'en' : 'zh']
+    }
 
     /**
      * 渲染一份说明：完整模式五段，简洁模式两段 + 建议。
@@ -334,6 +354,8 @@ window.__ModuleLoader__.load({
     function renderAnnotation(annotation, options = {}) {
       if (annotation === null || typeof annotation !== 'object') return null
       const brief = annotation.mode === 'brief'
+      const T = cardText(annotation)
+      const riskLabel = { low: T.riskLow, medium: T.riskMedium, high: T.riskHigh }
       const row = (label, value) => (typeof value === 'string' && value.trim() !== '')
         ? h('div', { className: 'dsab-row', key: label },
             h('div', { className: 'dsab-label' }, label),
@@ -341,16 +363,16 @@ window.__ModuleLoader__.load({
         : null
       const nodes = []
       if (!brief) {
-        nodes.push(row(TEXT.what, annotation.what))
-        nodes.push(row(TEXT.why, annotation.why))
+        nodes.push(row(T.what, annotation.what))
+        nodes.push(row(T.why, annotation.why))
       }
       nodes.push(h('div', { className: 'dsab-row', key: 'risk' },
-        h('div', { className: 'dsab-label' }, TEXT.risk),
+        h('div', { className: 'dsab-label' }, T.risk),
         h('div', { className: 'dsab-riskRow' },
-          h('span', { className: 'dsab-badge', 'data-risk': annotation.risk }, RISK_LABEL[annotation.risk] ?? annotation.risk),
-          annotation.confidence === 'medium' ? h('span', { className: 'dsab-note' }, TEXT.confidenceMedium) : null)))
-      nodes.push(row(TEXT.riskReason, annotation.riskReason))
-      nodes.push(row(TEXT.consequences, annotation.consequences))
+          h('span', { className: 'dsab-badge', 'data-risk': annotation.risk }, riskLabel[annotation.risk] ?? annotation.risk),
+          annotation.confidence === 'medium' ? h('span', { className: 'dsab-note' }, T.confidenceMedium) : null)))
+      nodes.push(row(T.riskReason, annotation.riskReason))
+      nodes.push(row(T.consequences, annotation.consequences))
       if (typeof annotation.advice === 'string' && annotation.advice.trim() !== '') {
         nodes.push(h('div', { className: 'dsab-advice', key: 'advice' }, annotation.advice))
       }
@@ -390,7 +412,7 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'dsab-root', 'data-approval-brief': 'detail' },
         h(Styles, { key: 'styles' }),
         h('div', { className: 'dsab-head', key: 'head' },
-          h('span', { className: 'dsab-tool' }, TEXT.command + ' · ' + (correlation?.name ?? '')),
+          h('span', { className: 'dsab-tool' }, cardText(view.status === 'ready' ? view.annotation : undefined).command + ' · ' + (correlation?.name ?? '')),
           code.text === '' ? null : h('span', { className: 'dsab-summary' }, correlation?.summary ?? '')),
         code.text === '' ? h('div', { className: 'dsab-note', key: 'nodetail' }, TEXT.noDetail) : h('pre', { className: 'dsab-code', key: 'code' }, code.text),
         ...body)
@@ -556,6 +578,17 @@ window.__ModuleLoader__.load({
             h('option', { value: 'full' }, TEXT.modeFull),
             h('option', { value: 'brief' }, TEXT.modeBrief)),
           h('div', { className: 'dsab-hint' }, TEXT.modeHint)),
+        h('div', { className: 'dsab-field', key: 'language' },
+          h('div', { className: 'dsab-fieldHead' },
+            h('span', { className: 'dsab-fieldLabel' }, TEXT.languageLabel)),
+          h('select', {
+            className: 'dsab-select',
+            value: String(config.language ?? 'zh'),
+            onChange: (event) => update({ language: event.target.value })
+          },
+            h('option', { value: 'zh' }, TEXT.languageZh),
+            h('option', { value: 'en' }, TEXT.languageEn)),
+          h('div', { className: 'dsab-hint' }, TEXT.languageHint)),
         h('div', { className: 'dsab-field', key: 'model' },
           h('div', { className: 'dsab-fieldHead' },
             h('span', { className: 'dsab-fieldLabel' }, TEXT.modelLabel),
