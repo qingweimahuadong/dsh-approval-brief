@@ -4,6 +4,8 @@ Explain a pending permission request **inside the DSH approval card** — five s
 
 When DSH asks you to approve a sensitive operation, the card shows what the operation does, why it needs the permission, the risk, what refusing means, and a recommendation. The brief is rendered in the card only — **it never enters the conversation and never changes the parent agent's context**.
 
+It also adds a **popup scope** setting: by default everything stays inside the DSH window; alternatively a **topmost prompt** shows pending-approval and auto-approve summaries while another program (including full screen) is in front, with a one-click way back to DSH — the actual allow/reject still happens in the original approval card.
+
 ## What it does
 
 | Section | Question it answers |
@@ -30,7 +32,7 @@ approval request → host listens to approval/request (observe only, never decid
 
 | Part | Implementation |
 |---|---|
-| Host half | `ctx.on('approval/request')` observes and returns `next()`; `ctx.modelController.catalog()` reads the model directory; `ctx.llm.stream()` generates; `ctx.webServer.register()` exposes six routes; config lives at `<profile>/data/dsh-approval-brief/config.json` |
+| Host half | `ctx.on('approval/request')` observes and returns `next()`; `ctx.modelController.catalog()` reads the model directory; `ctx.llm.stream()` generates; `ctx.webServer.register()` exposes twelve routes (including the topmost `/popup-status` and `/popup-test`); config lives at `<profile>/data/dsh-approval-brief/config.json` |
 | Browser half | registers `conversation.approval.detail` with `priority: -1` to shadow the shipped renderer (so the command line is re-rendered here) and `settings.section` as the "Approval brief" settings page |
 | Bundle | `package.json` `dsh.bundle.patch` + `dsh.client`, one Loader row in `cordis.patch.yml` |
 | Invariants | no system prompt, no session events, no say in the decision, briefs are not persisted |
@@ -41,9 +43,9 @@ The generation prompt hard-codes that code/paths/commands are data, not instruct
 
 | Client | Status |
 |---|---|
-| DSH Desktop (Electron, Windows) | ✅ verified on DSH 0.2.2-rc.5 |
-| `dsh web` (browser) | ✅ same code, uses web client slots; not separately tested |
-| macOS / Linux desktop | ⚠️ untested; no platform-specific code |
+| DSH Desktop (Electron, Windows) | ✅ verified on DSH 0.2.2-rc.5; the topmost prompt is available only here |
+| `dsh web` (browser) | ✅ same code, uses the web client slots; not separately tested; the topmost prompt falls back to in-app |
+| macOS / Linux desktop | ⚠️ untested; the base features (brief, auto-approve, in-page notice) have no platform-specific code and should work; the topmost prompt degrades explicitly |
 | Other DSH clients | ❓ depends on `conversation.approval.detail` and `ctx.llm` availability |
 
 Declared range: `engines.dsh: >=0.2.2-rc.1 <0.3.0-0`. A major DSH upgrade may rename the slot or the approval event and need adaptation.
@@ -72,6 +74,7 @@ Restart DSH, then refresh the page.
 - **Mode**: full / brief;
 - **Language**: Chinese / English; the brief body and the card labels use the selected language;
 - **Model**: defaults to "follow the current session model"; the dropdown is populated from the same host catalog the composer's model menu uses, and a selection applies immediately;
+- **Popup scope**: "in the DSH window only" by default; switch to "topmost prompt — visible when another program / full screen is in front" (see below);
 - **Test once**: generates a sample brief inline — no approval card, no session impact.
 
 ## Auto-approve (v0.2, dangerous)
@@ -105,6 +108,28 @@ Safety design:
 - Every decision is appended to `<profile>/data/dsh-approval-brief/auto-approve.log` and the latest ones are visible in the settings page.
 - Grants are one-shot (`allowed-once`); nothing persists and DSH's sandbox/approval policy is unchanged.
 
+## Popup scope (topmost prompt, Windows desktop)
+
+**Settings → Approval brief → Popup scope** offers two values:
+
+| Value | Behavior |
+|---|---|
+| **In the DSH window only** (default) | Exactly the old behavior: briefs and auto-approve notices are drawn inside the DSH page (native approval card + bottom-right overlay). |
+| **Topmost prompt — visible when another program / full screen is in front** | While DSH is not the foreground window, a small always-on-top window shows pending-approval summaries and recent auto-approve notices, plus a "Back to DSH" button. It hides itself as soon as DSH gets focus again. A "Test topmost prompt" button forces a 15-second test window so you can verify the channel. |
+
+**The topmost window is a mirror only — it never decides**:
+
+- Allow / reject still happen only in the original approval card inside DSH. Clicking the topmost window (title, summary, anywhere) never grants anything and never bypasses the original flow.
+- Not doing in-place approval from the system prompt is deliberate: the browser-side approval card is the single source of truth; the system-level prompt is a reminder. The only real action on the window is bringing DSH back to the front.
+- The window is drawn by a PowerShell + WinForms helper spawned by the plugin host, **not** by the DSH Electron shell: DSH desktop exposes no window / always-on-top API to plugins, and the plugin host is a plain Node child process. The helper therefore carries only the summary and the "Back to DSH" button; it cannot host the native approval card.
+- Showing, hiding, and closing the helper does not steal focus; only clicking "Back to DSH" raises DSH.
+
+**Fallback (never silent)**:
+
+- Available only on **Windows + DSH Desktop + Windows PowerShell**;
+- macOS / Linux, `dsh web` in a browser, a missing `powershell.exe`, a helper that failed to start, or a policy that blocks script execution: the settings page shows the reason and the behavior automatically falls back to "in the DSH window only". The approval card and auto-approve are unaffected;
+- Full-screen caveats: the topmost window covers borderless full screen and most full-screen apps; exclusive full screen (some games) and Windows Focus Assist / Do Not Disturb may hide or suppress always-on-top windows — there is no stable system API to guarantee coverage of exclusive full screen. The in-page prompt remains available.
+
 ## Rebuild it yourself
 
 If another DSH client cannot install this, paste `docs/RECREATE.md` into that DSH/DeepSeek conversation and let it rebuild the plugin from the specification.
@@ -113,6 +138,7 @@ If another DSH client cannot install this, paste `docs/RECREATE.md` into that DS
 
 - No system prompt, no AGENTS.md, no session events; the parent agent sees exactly what it would without the plugin.
 - **It has no say in the decision by default**: with every auto-approve switch off it observes `approval/request` and always returns `next()`. Only an explicitly enabled switch can answer `allowed-once` for a matching request.
+- The topmost prompt is a side channel too: it only mirrors "approval waiting / just auto-approved"; the only path that returns an approval outcome is still the original card (or an explicitly enabled auto-approve).
 - Briefs are not persisted into the session log (by design).
 - Local cache for 10 minutes; switching mode regenerates.
 
@@ -123,17 +149,22 @@ If another DSH client cannot install this, paste `docs/RECREATE.md` into that DS
 - The catalog depends on the host exposing `modelController`; without it the dropdown only offers "follow the session model".
 - Auto-approve spends one extra model call; the approval request carries no arguments, so the plugin recovers them from the session log by `callId` and refuses to auto-judge when it cannot.
 - The brief lives in the plugin's own client code. If the plugin is disabled or being reloaded when an approval appears (most often the "enable plugin" request itself), the card has no brief section, or shows "cannot reach the plugin host" with a Retry button. The approval still works; approve and retry, or refresh the page afterwards.
+- The topmost prompt requires the plugin host plus DSH Desktop; `dsh web` / non-Windows shows the reason and falls back to the in-page prompt. If the helper process dies, the settings page shows the reason and re-selecting "topmost prompt" (or restarting DSH) retries.
+- The topmost prompt does not cover exclusive full screen or Focus Assist / Do Not Disturb. The "Test topmost prompt" button verifies whether the system lets it display, but no plugin can guarantee every full-screen scenario.
 
 ## Development
 
 ```
-index.js         host half: approval listener, auto-approve decisions, generation, HTTP routes, config
+index.js         host half: approval listener, auto-approve decisions, generation, HTTP routes, config, topmost wiring
 auto.js          read-only classifier, reviewer prompt/parse, risk review call
+topmost.js       topmost prompt: capability probe, mirror state machine, helper lifecycle (pure Node, unit-testable)
+topmost-popup.ps1 Windows topmost-window helper (PowerShell 5.1 + WinForms, ASCII-only; all copy comes from the state file)
 client.js        browser half: approval-card renderer + settings page
 cordis.patch.yml bundle patch
 locale/*.json    plugin metadata (zh/en)
-scripts/smoke-host.mjs  host smoke test (strict Proxy mimicking the Cordis guard)
-scripts/smoke-auto.mjs  offline tests for the read-only classifier, risk JSON, config merge
+scripts/smoke-host.mjs    host smoke test (strict Proxy mimicking the Cordis guard)
+scripts/smoke-auto.mjs    offline tests for the read-only classifier, risk JSON, config merge
+scripts/smoke-topmost.mjs popup-scope config, mirror state machine, fallback reporting, helper -DryRun tests
 ```
 
 Host changes require a DSH restart; `client.js` changes only need a page refresh.

@@ -6,6 +6,7 @@
 > - 审批卡片里出现一段模型写的说明（完整五段 / 简洁两段），命令行仍然可见；
 > - 设置页多一页「审批解释」：开关、模式、语言、模型、思考强度；
 > - 自动审批（默认全关）：按「只读/查询、低、中、高」四个等级自动放行，每个等级可单独开关「弹窗提示」；
+> - 弹窗显示范围（默认仅 DSH 窗口内）：可切换为「置顶提示」，DSH 不在前台（含切到其他程序/全屏）时用系统置顶小窗显示待审批摘要与自动通过提示，并一键回到 DSH；置顶窗只提醒，批准/拒绝仍在原审批卡里完成；
 > - 中/高风险首次开启要先读免责声明并勾选确认，不勾选点确认会红字提示 + 勾选框震动；
 > - 自动通过时网页右下角弹一条带 12 秒倒计时的通知（不是原生审批卡）；
 > - 每次自动判定都写 `auto-approve.log` 审计记录，设置页可看最近记录；
@@ -24,8 +25,9 @@
 1. **说明**：DSH 弹出权限审批卡片时，用一个模型生成说明，渲染在卡片里；说明有完整模式（做什么 / 为什么需要这个权限 / 风险 / 判定理由 / 后果 / 建议）和简洁模式（风险 / 判定理由 / 后果 / 建议）。
 2. **自动审批**：在审批请求进入浏览器面板之前，按配置的等级开关直接返回 `allowed-once`；任何不确定都退回人工（fail-closed）。
 3. **通知**：自动通过时，如果该等级的「弹窗提示」开着，先在网页右下角弹一条通知，再执行。
-4. **设置页**：开关、模式、语言、模型、思考强度、四个自动通过开关、每个等级独立的弹窗提示开关、最近自动审批记录、测试按钮。
-5. **边界**：说明只显示在卡片里，不写系统提示、不追加会话事件、不进入父代理上下文；自动审批只在显式开启的等级上生效。
+4. **设置页**：开关、模式、语言、模型、思考强度、弹窗显示范围、四个自动通过开关、每个等级独立的弹窗提示开关、最近自动审批记录、测试按钮。
+5. **弹窗显示范围**：默认 `in-app`（仅 DSH 窗口内）。可选 `topmost`：DSH 不在前台时，用插件自己 spawn 的 PowerShell + WinForms 置顶小窗镜像「待审批 / 最近自动通过」，并给「回到 DSH 处理」；该窗口**不参与裁决**，批准/拒绝仍只在原审批卡里完成。
+6. **边界**：说明只显示在卡片里，不写系统提示、不追加会话事件、不进入父代理上下文；自动审批只在显式开启的等级上生效。
 
 ## 二、先做前置检查（不要跳过）
 
@@ -46,6 +48,8 @@ dsh-approval-brief/
   cordis.patch.yml     # 插入一行 Loader row
   index.js             # 宿主半区（Node ESM）
   auto.js              # 只读判定 / 评审提示词与调用（纯函数可单测）
+  topmost.js           # 置顶提示：能力探测、镜像状态机、helper 生命周期
+  topmost-popup.ps1    # Windows 置顶小窗 helper（PowerShell 5.1 + WinForms，纯 ASCII）
   client.js            # 浏览器半区（__ModuleLoader__ 格式，无需构建）
   locale/zh.json       # meta.title / meta.description
   locale/en.json
@@ -54,8 +58,11 @@ dsh-approval-brief/
   README.zh.md
   LICENSE              # MIT
   scripts/smoke-auto.mjs  # 离线单测（判定、评审解析、配置归一化）
+  scripts/smoke-topmost.mjs # 弹窗显示范围、镜像状态机、降级与 helper -DryRun
   docs/RECREATE.md     # 本文件
 ```
+
+> 置顶提示不是「必须功能」：`topmost.js` 缺失时宿主仍应正常加载，只是 `effective` 永远退回 `in-app` 并在设置页说明原因。复刻时如果目标环境拿不到 PowerShell，可以不做 helper，只保留设置页与降级文案。
 
 `package.json` 要点（`version` 用 0.2.0）：
 
@@ -74,7 +81,8 @@ dsh-approval-brief/
     "./icon": "./icon.svg"
   },
   "files": [
-    "index.js", "auto.js", "client.js", "cordis.patch.yml",
+    "index.js", "auto.js", "topmost.js", "topmost-popup.ps1", "client.js",
+    "cordis.patch.yml",
     "locale/*.json", "icon.svg", "README.md", "README.zh.md", "LICENSE"
   ],
   "dsh": {
@@ -128,12 +136,19 @@ ctx.on('approval/request', async function (request, next) {
   } catch (error) {
     trace('auto decide failed: ' + String(error && error.message))
   }
-  return next()
+  // 置顶提示：只镜像「有待审批」，返回的清理函数在审批结束时撤掉小窗条目。
+  const closeMirror = mirrorPendingApproval(request)
+  try {
+    return await next()                              // 唯一裁决路径，原样交回后续 answerer
+  } finally {
+    if (typeof closeMirror === 'function') closeMirror()
+  }
 }, { prepend: true })
 ```
 
 - `prepend: true` 让监听器排在浏览器审批面板之前；返回 `allowed-once` 时卡片不会出现。
 - 自动审批全部关闭时 `autoDecide` 返回 `undefined`，等价于「永远 `next()`」。
+- **`mirrorPendingApproval` 绝不返回审批结果**：它只在 `popupScope === 'topmost'` 且置顶能力可用时，把 `{callId, tool, summary, reason, risk?}` 写进置顶窗状态文件；`next()` 的返回值仍是本监听器唯一的裁决输出。拿不到能力时它返回 `null`，行为与没写这一行完全一致。`request.signal` 的 abort 也会撤掉镜像（审批被取消时提示不残留）。
 - `request` 字段：`{ agent, toolName, callId?, reason?, displayReason?, signal? }`；**不要假设它带工具实参**。
 - 解析出模型路由后按 `callId` 缓存到 `state().routes`（`Map`），供设置页「当前生效」与生成时兜底。
 
@@ -146,6 +161,7 @@ ctx.on('approval/request', async function (request, next) {
   "enabled": true,
   "mode": "full",
   "language": "zh",
+  "popupScope": "in-app",
   "provider": "",
   "model": "",
   "reasoningEffort": "max",
@@ -165,6 +181,7 @@ ctx.on('approval/request', async function (request, next) {
 ```
 
 - `mode: "full" | "brief"`；`language: "zh" | "en"`；`provider/model` 为空表示跟随会话模型；`reasoningEffort: low|high|max`。
+- `popupScope: "in-app" | "topmost"`（默认 `"in-app"`）：提示只出现在 DSH 页面内，或额外镜像到 Windows 置顶小窗。未知值回退 `"in-app"`。
 - `auto.enabled` 是总开关；`auto.readOnly|low|medium|high` 是四个自动通过开关；`show*` 是每级「弹窗提示」；`disclaimerAcknowledged` 记住用户已确认过免责声明。
 - 归一化：未知字段丢弃，非法值回退默认；`auto` 缺省全关、`show*` 缺省全开。
 - POST `/config` 支持只给部分字段；`auto` 必须**按字段合并**，不能整对象覆盖。写入用临时文件 + `rename` 原子替换。
@@ -183,8 +200,10 @@ ctx.on('approval/request', async function (request, next) {
 | `/auto-log?limit=` | GET | `{ entries, stats }`，entries 是最近的自动判定记录 |
 | `/events` | GET | SSE：连上先发 `event: hello`；自动通过时发 `event: auto`，data 为通知 JSON；30 秒一次 `: ping` 心跳 |
 | `/test-notice` | POST | 广播一条合成通知，返回 `{ ok, clients, notice }`（设置页按钮用） |
+| `/popup-status` | GET | `{ ok, popupScope, effectivePopupScope, supported, reason, runtimeError, effective, helperRunning, windowReady, pendingApprovals, notices }`；设置页据此显示置顶提示是否生效及降级原因 |
+| `/popup-test` | POST | 强制弹一次 15 秒测试置顶小窗并等 helper 就绪，返回 `{ ok, reason, requested, effective }` |
 | `/notice-ack` | POST | 页面收到通知后的回执 `{seq}`，只写 `boot.log` 用于排障 |
-| `/diag` | GET | 自检：配置、生成统计、缓存、最近一次生成、auto 统计与 SSE 客户端数 |
+| `/diag` | GET | 自检：配置、生成统计、缓存、最近一次生成、auto 统计与 SSE 客户端数、置顶提示状态 |
 
 - 请求体上限 256 KB；解析失败返回 400。
 - 信任栅栏：`sec-fetch-site` 为 `cross-site` 一律 403；否则 `Host` 必须是回环（`127.0.0.1` / `localhost` / `::1`）或请求为 same-origin。
@@ -419,18 +438,17 @@ user 文本：
 ```js
 async function grantWithNotice(entry, auto) {
   recordAuto({ ...entry, outcome: 'allowed' })
-  if (showFlagFor(auto, entry.level) && state().autoClients.size > 0) {
-    state().autoNoticeSeq += 1
-    broadcastAuto({
-      seq: state().autoNoticeSeq,
-      at: new Date().toISOString(),
-      tool: entry.tool,
-      risk: entry.risk,
-      level: entry.level,
-      source: entry.source,
-      reason: String(entry.reason ?? '').slice(0, 200)
-    })
-    await sleep(800)       // 让用户先看见通知，再执行
+  if (showFlagFor(auto, entry.level)) {
+    let popupShown = false
+    const config = readConfig()
+    if (config.popupScope === 'topmost' && state().popup?.active('topmost')) {
+      popupShown = state().popup.notice({ tool, risk, level, reason }) === true
+    }
+    if (state().autoClients.size > 0) {
+      state().autoNoticeSeq += 1
+      broadcastAuto({ seq: state().autoNoticeSeq, at: new Date().toISOString(), tool, risk, level, source, reason })
+    }
+    if (state().autoClients.size > 0 || popupShown) await sleep(800)  // 让用户先看见通知，再执行
   }
   return 'allowed-once'
 }
@@ -439,7 +457,7 @@ async function grantWithNotice(entry, auto) {
 - `showFlagFor(auto, level)`：`readOnly→showReadOnly`、`low→showLow`、`medium→showMedium`、`high→showHigh`，缺省视为开。
 - `broadcastAuto` 向 `state().autoClients`（`Set<res>`）逐个写 `event: auto\ndata: {json}\n\n`；写失败移出集合。
 - `/events`：连上先写 `event: hello\ndata: {}\n\n`，加入集合；每 30 秒写 `: ping\n\n`；`req/res` 关闭时清理。
-- 只有 SSE 有客户端时才等 800ms；没有页面就不等，直接放行。
+- 只有 SSE 有客户端、或置顶窗真的收到提示时，才等 800ms；两者都没有就不等，直接放行（默认 `in-app` 且页面没开时与原版一致）。
 
 #### 4.9.7 测试通知
 
@@ -464,6 +482,67 @@ brief start callId=… tool=… args=yes|no recentUser=n
 brief ready callId=… tool=… took=…ms
 brief error callId=… tool=… took=…ms error=…
 ```
+
+### 4.10 弹窗显示范围 / 置顶提示（`topmost.js` + `topmost-popup.ps1`）
+
+**目标**：配置 `popupScope: 'topmost'` 时，DSH 窗口不在前台（切到其他程序、无边框全屏）也能看到「待审批 / 自动通过」提示，并能一键回到 DSH 处理。**置顶窗只提醒、不裁决**：审批卡仍是唯一事实来源。
+
+**为什么必须外挂进程**：DSH 桌面版的插件宿主是 Electron 的 Node 子进程（`ELECTRON_RUN_AS_NODE`），拿不到 `BrowserWindow`；DSH 也没有给插件的「开窗 / 置顶 / 系统通知」服务。因此置顶窗由宿主 `spawn` 一个 `powershell.exe -STA -File topmost-popup.ps1`（WinForms）绘制，宿主通过状态文件与它通信。
+
+**核心约束**：
+
+1. `mirrorPendingApproval(request)` 只写状态文件，返回清理函数；**绝不返回审批结果**。`next()` 仍是唯一裁决路径。
+2. 能力不可用（非 Windows / 非 Electron 桌面宿主 / 缺 `powershell.exe` / helper 启动失败 / 脚本被策略拦截）→ `effective` 自动退回 `in-app`，`/popup-status.reason` 给出原因，设置页显示；**不静默、不抛、不阻塞审批**。
+3. 窗口出现/隐藏/关闭不能抢焦点：WinForms 的 `Form.TopMost = $true` 在首次 show 时会激活窗口。做法是：不设 `TopMost` 属性，先 `ShowWindow(hwnd, SW_SHOWNOACTIVATE)`，再 `SetWindowPos(hwnd, HWND_TOPMOST, …, SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE)`。
+4. 只看前景窗口判断 DSH 是否在前台：`GetForegroundWindow()` → `GetAncestor(GA_ROOT)` → `GetWindowThreadProcessId`，与宿主父进程（Electron 主进程）PID 比较；DSH 在前台就隐藏，离开前台就显示。helper 收到 `-DshPid <ppid>`；拿不到时退回按进程名 `DeepSeek Harness` 找。
+5. 所有界面文字由宿主写进状态文件（helper 保持纯 ASCII，避免 PowerShell 5.1 把 UTF-8 中文读坏）。
+
+**状态文件协议**（宿主原子写 `tmp + rename`；默认放 `os.tmpdir()/dsh-approval-brief-<hostPid>/popup-state.json`，不写 profile 数据目录）：
+
+```json
+{
+  "version": 1,
+  "hostPid": 12345,
+  "dshPid": 6789,
+  "updatedAt": "ISO",
+  "language": "zh",
+  "signature": "l:zh|a:<callId,...>|n:<seq,...>",
+  "ui": {
+    "title": "DSH 审批待处理",
+    "lines": ["待审批 · bash：Get-Content x.log", "已自动通过 · read · 只读/查询"],
+    "hint": "置顶窗只提醒，不代替你裁决。点「回到 DSH 处理」，在原审批卡里完成「允许一次 / 拒绝」。",
+    "focusLabel": "回到 DSH 处理",
+    "closeLabel": "关闭"
+  },
+  "approvals": [{ "key": "<callId>", "tool": "bash", "summary": "…", "risk": "low" }],
+  "notices": [{ "seq": 1, "tool": "read", "level": "readOnly", "expiresAt": 0, "force": false, "test": false }]
+}
+```
+
+- `signature` 由语言 + 待审批 key + 提示 seq 组成；helper 用它判断内容是否变化、以及「用户点关闭后是否来了新内容」。
+- `notices[].force` 只给设置页「测试置顶提示」用：强制显示，即使 DSH 在前台；`expiresAt` 到期后宿主在下一次 flush 时清掉，helper 也会过滤过期条目。
+- helper 启动后先写 `popup-ready.json`（`{pid, at}`），`/popup-test` 借此确认通道真的可用，再返回 `ok:true`。
+- helper 每 ~300ms 读状态文件；宿主进程消失（`Get-Process -Id $HostPid`）或内容清空超过 10 秒就退出 0；异常退出非 0，理由写进 `popup-error.txt`（`-ErrorFile`），宿主退出时读取并记 `runtimeError`，设置页可见。宿主 spawn helper 时 `stdio: 'ignore'`，不依赖子进程管道（受限宿主/沙箱里管道捕获会 EPERM）。
+
+**helper 行为**：
+
+- 无内容不创建进程；有内容才 spawn。内容变化时重建窗口文字（标题、多行摘要、提示语、两个按钮），按测量高度调整窗口尺寸，固定在主屏工作区右下角。
+- 按钮只有两个：`ui.focusLabel`（找 DSH 主窗口 → `ShowWindow(SW_RESTORE)` → `SetForegroundWindow`，失败时 `Start-Process 'dsh://open'`）与 `ui.closeLabel`（隐藏窗口，记住当前 signature；新内容到来才再显示）。
+- 关闭按钮、标题栏 `×` 都只隐藏不退出；进程退出只由宿主进程消失 / 内容清空超时决定。
+
+**宿主侧状态机（`createTopmostPopup`）**：
+
+- `probeCapability({forceSupported?})`：`win32` + `process.versions.electron` + `powershell.exe` 存在 + helper 脚本存在；
+- `beginApproval(entry)` → 加进 `approvals` Map，返回 `() => delete`；`notice(entry)` → 加进 `notices`（TTL 12s，测试 15s）；两者都 `scheduleFlush()`（40ms 合并）；
+- `flushNow()`：`pruneNotices()` → 写状态文件 → 有内容则 `spawnHelper()` → 按最早到期时间安排下一次 flush；
+- 频繁 spawn 保护：60 秒内最多 3 次；helper 异常退出时记 `runtimeError`，不无限重启；`resetRuntime()` 在用户重选 `popupScope` 时调用，等于「重试一次」；
+- `status(requested)` 返回 `{supported, reason, runtimeError, requested, effective, helperRunning, windowReady, pendingApprovals, notices, language}`；
+- `testWindow(requested)`：仅在 `topmost` 且能力可用时，写一条 15 秒 `force:true test:true` 提示，等 ready 文件最多 4 秒，返回 `{ok, reason}`；
+- `dispose()`：写空状态 → `kill()` helper → 删临时目录，包在 `try/catch` 里。
+
+**测试点（`scripts/smoke-topmost.mjs`）**：配置归一化、`summarizeCall`、`buildPopupUi` 中英文案、能力探测、`/popup-status` 在普通 Node 下如实降级、镜像状态机（写入/清理/过期）、`mirrorPendingApproval` 接线（临时 profile + `spawn:false` 不开窗）、helper `-DryRun`（语法 + JSON 解析）。真正开窗的验证只能手工做：`helper -DryRun` 之外，用状态文件驱动 helper，确认窗口 `WS_EX_TOPMOST`、不抢焦点、DSH 前台时隐藏、点「回到 DSH」能把窗口抬到前台、状态清空后退出。
+
+
 
 ## 五、浏览器半区（client.js）
 
@@ -521,7 +600,13 @@ ctx.slots.inject('settings.section', () =>
 4. **解释语言**下拉：`中文` / `English`；说明「说明正文（以及卡片上的标题）使用所选语言；只影响生成与展示，不影响其他设置。」
 5. **解释模型**下拉：第一项「跟随当前会话模型」，其余来自 `/models`；右侧显示「当前生效：provider / model（来源）」，来源文案 `手动指定` / `跟随当前会话` / `部署默认模型` / `未找到可用模型`；目录不可用时显示「未能读取宿主的模型目录，将保持「跟随当前会话模型」；如需指定，可展开「高级」手动填写。」（原版界面里其实没有「高级」区，这句话只是提示文案；照抄即可，不要再加手填输入框），**不要手填输入框**。
 6. **思考强度**下拉：`low` / `high` / `max`。
-7. **自动审批（危险）**区块：
+7. **弹窗显示范围**下拉（v0.2.0 新增）：
+   - label「弹窗显示范围」；选项 `仅 DSH 窗口内（默认）`（`in-app`）与 `置顶提示：切到其他程序 / 全屏也能看到`（`topmost`）；
+   - 说明：「「仅 DSH 窗口内」时，审批说明与自动通过提示只出现在 DSH 页面里（与原来一致）。「置顶提示」会在 DSH 窗口不在前台时，用系统置顶小窗显示待审批摘要与自动通过提示，并提供「回到 DSH 处理」按钮；批准 / 拒绝仍然只能在原审批卡里完成，置顶窗只做提醒。」；
+   - 选 `topmost` 时显示「测试置顶提示」按钮（POST `/popup-test`）与结果文案：成功「已弹出置顶小窗（15 秒后自动消失）；在 DSH 外也能看到即生效」/ 失败「置顶提示不可用：{原因}」；
+   - 每次加载设置页 GET `/popup-status`；`popupScope === 'topmost'` 但 `effective !== 'topmost'` 时显示警告行：「当前环境不支持置顶提示：{reason}。已自动退回「仅 DSH 窗口内」。」
+   - 选 `topmost` 且生效时显示提示「当前：置顶提示已生效（有提示时才会弹出小窗）。」；`in-app` 时可选显示「当前：仅 DSH 窗口内。」
+8. **自动审批（危险）**区块：
    - 标题「自动审批（危险）」+ 总开关；
    - 说明「命中下面的开关时，审批卡片不再出现，操作直接执行；任何不确定都会退回人工审批。」；
    - 总开关打开时显示红色警告「⚠ 开启高风险后，敏感数据外发、改凭据这类操作也会直接执行，没有任何人工确认。」；
@@ -532,9 +617,9 @@ ctx.slots.inject('settings.section', () =>
      - 中风险——说明「删除/覆盖既有文件、force push/改写历史、生产环境读写/部署、对外发送、改权限或系统设置。由评审模型判定。」
      - 高风险（强烈不建议）——说明「敏感数据外发、改凭据、把敏感文件移出工作区。DSH 自带 Auto review 对高风险是硬拒绝。由评审模型判定。」
    - 「最近自动审批记录」标题 + 「刷新」按钮 + 列表（空时「还没有自动审批记录。」）；每行：时间（HH:MM:SS）、工具、风险（低/中/高）、来源（只读工具/只读命令/评审模型）、结果（已自动通过/交回人工）；`outcome=allowed` 用红色。
-8. **验证 → 测试一次**按钮：POST `/start` 用合成 callId（`test-<随机>`）、`toolName:'example'`、示例实参，每秒轮询 `/explain` 最多 60 次，就地在下方渲染说明；失败显示原因。
-9. 底部状态行（保存中… / 已保存 / 保存失败）。
-10. 任何改动**立即保存**（POST `/config`），不需要「保存」按钮；`auto` 是嵌套对象，按字段合并后再 POST，别把其它开关重置。
+9. **验证 → 测试一次**按钮：POST `/start` 用合成 callId（`test-<随机>`）、`toolName:'example'`、示例实参，每秒轮询 `/explain` 最多 60 次，就地在下方渲染说明；失败显示原因。
+10. 底部状态行（保存中… / 已保存 / 保存失败）。
+11. 任何改动**立即保存**（POST `/config`），不需要「保存」按钮；`auto` 是嵌套对象，按字段合并后再 POST，别把其它开关重置。
 
 **中/高二次确认窗**（用 `createPortal` 挂到 `document.body`）：
 
@@ -619,6 +704,13 @@ es.addEventListener('auto', (event) => {
    - 首次勾选中/高风险 → 确认窗出现且勾选框为空；不勾选点二次确认 → 红字提示 + 勾选框震动、不保存；勾选后确认 → 开关打开且 `disclaimerAcknowledged: true`；
    - 再次开启 → 勾选框默认已勾；取消 → 开关保持关闭；
 9. 失败重试：在审批卡打开时停用再启用插件 → 卡片先在 ~1.8 秒内重试，仍失败则显示「连不上插件宿主…」+「重试」；插件恢复后点「重试」能生成（`force: true` 清掉旧失败）。
+10. 弹窗显示范围（Windows 桌面版）：
+    - 默认 `in-app`：审批与自动通过提示仍只在页内，行为与旧版一致；
+    - 切到 `topmost`：`GET /popup-status` 返回 `supported:true`、`effective:'topmost'`；点「测试置顶提示」出现 15 秒置顶小窗，且**不抢焦点**；
+    - 切到别的程序（或让 DSH 失焦）→ 小窗显示待审批摘要；点「回到 DSH 处理」→ DSH 回到前台、小窗隐藏；点「关闭」→ 本次内容不再显示，新审批到来会重新显示；
+    - 触发一次人工审批（不带自动审批），确认置顶窗出现摘要，且**在置顶窗上点任何地方都不会批准**；回到原审批卡批准后置顶窗条目消失；
+    - 触发一次自动通过（弹窗提示开）→ 置顶窗出现「已自动通过」；`in-app` 模式下不会出现置顶窗；
+    - 非 Windows / `dsh web` / 假装找不到 `powershell.exe`：设置页红字说明原因，`effective` 退回 `in-app`，审批不受影响。
 
 ## 八、客户端不兼容时的降级
 
@@ -626,6 +718,8 @@ es.addEventListener('auto', (event) => {
 - 若没有 `settings.section`：改用插件自己的配置页插槽，或让用户在 profile 的 `cordis.patch.yml` 里改配置；
 - 若没有 `ctx.modelController`：模型下拉只保留「跟随会话」，并明确告知用户原因，不要假装列出来；
 - 若没有 `ctx.webServer`：说明与自动审批都不可用；保留审批旁听但直接 `next()`，并明确告诉用户能力缺失。
+- 若没有置顶提示能力（非 Windows / 非 Electron 桌面宿主 / 无 PowerShell）：`popupScope` 仍可保存，但 `effective` 自动退回 `in-app`，设置页必须显示原因；不要静默假装成功，也不要让审批因此报错或阻塞。
+- 若目标环境无法 spawn 进程：可以只做设置页 + 降级文案（不附带 `topmost.js` / `topmost-popup.ps1`），当前实现里 `createTopmostPopup` 抛错也会被 `apply` 捕获并退回 `in-app`。
 
 ## 九、已知限制（写进 README）
 
@@ -634,4 +728,6 @@ es.addEventListener('auto', (event) => {
 - 解释不落会话日志，事后不可回看。
 - 自动审批的评审会多一次模型调用（8 秒上限）；审批请求不带实参，插件靠 `callId` 从会话日志找回，找不到就不自动判；只读 shell 判定是保守子集，宁可漏判也不误放。
 - 说明由插件自己的客户端代码渲染：插件被停用或正在重载时（最常见的是「启用插件」那张卡），卡里不会有说明或提示连不上宿主；审批本身不受影响。
+- 置顶提示（`topmost`）只在 Windows 桌面版验证过；它是外挂 PowerShell 窗口，不是 DSH 原生窗口，只能承载摘要与「回到 DSH」，**不能承载原审批卡、不能就地批准**；不覆盖独占全屏与专注助手/勿扰，Windows 没有稳定 API 能保证覆盖独占全屏。
+- 置顶提示的 helper 进程异常退出时，`/popup-status.runtimeError` 会给出原因并退回 `in-app`；重新选择一次显示范围或重启 DSH 会重试。
 - 依赖 `conversation.approval.detail` 与 `approval/request`；DSH 大版本升级可能需要适配。

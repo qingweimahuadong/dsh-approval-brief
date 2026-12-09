@@ -1,6 +1,6 @@
 {
   "name": "dsh-approval-brief",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Explain a pending permission request inside the DSH approval card, with an optional risk-based auto-approve (read-only, low, medium and high) and an audit trail. 审批弹窗内的授权说明，外加按风险自动审批（只读/低/中/高）与审计记录。",
   "type": "module",
   "license": "MIT",
@@ -15,6 +15,8 @@
   "files": [
     "index.js",
     "auto.js",
+    "topmost.js",
+    "topmost-popup.ps1",
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",
@@ -23,6 +25,9 @@
     "README.zh.md",
     "LICENSE"
   ],
+  "scripts": {
+    "test": "node scripts/smoke-auto.mjs && node scripts/smoke-host.mjs && node scripts/smoke-topmost.mjs"
+  },
   "keywords": [
     "dsh",
     "dsh-plugin",

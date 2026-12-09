@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Approval brief",
-    "description": "Adds a five-section explanation to the permission approval card — what the operation does, why it needs the permission, the risk, what refusing means, and a recommendation — plus risk-based auto-approve switches (read-only/query, low, medium, high) with a per-level show-notice switch and a disclaimer confirmation for medium/high. Every auto decision is audited and all switches default to off."
+    "description": "Adds a five-section explanation to the permission approval card — what the operation does, why it needs the permission, the risk, what refusing means, and a recommendation — plus risk-based auto-approve switches (read-only/query, low, medium, high) with a per-level show-notice switch and a disclaimer confirmation for medium/high. Also adds a popup scope setting: in-app only (default), or a topmost prompt that shows pending-approval summaries and auto-approve notices while another program (including full screen) is in front; decisions still happen only in the original approval card. Every auto decision is audited and all switches default to off."
   }
 }

@@ -120,7 +120,20 @@ window.__ModuleLoader__.load({
       autoTestNotice: '发一条测试通知',
       autoTestNoticeNoClient: '没有在线页面，刷新后重试',
       autoTestNoticeFailed: '发送失败',
-      autoTestNoticeSent: '已发送，注意右下角'
+      autoTestNoticeSent: '已发送，注意右下角',
+      popupScopeLabel: '弹窗显示范围',
+      popupScopeInApp: '仅 DSH 窗口内（默认）',
+      popupScopeTopmost: '置顶提示：切到其他程序 / 全屏也能看到',
+      popupScopeHint: '「仅 DSH 窗口内」时，审批说明与自动通过提示只出现在 DSH 页面里（与原来一致）。「置顶提示」会在 DSH 窗口不在前台时，用系统置顶小窗显示待审批摘要与自动通过提示，并提供「回到 DSH 处理」按钮；批准 / 拒绝仍然只能在原审批卡里完成，置顶窗只做提醒。',
+      popupScopeActive: '当前：置顶提示已生效（有提示时才会弹出小窗）。',
+      popupScopeInAppActive: '当前：仅 DSH 窗口内。',
+      popupScopeUnsupported: '当前环境不支持置顶提示：{reason}。已自动退回「仅 DSH 窗口内」。',
+      popupStatusUnavailable: '读不到置顶提示状态（宿主可能正在重载或还没加载新版本），暂时按「仅 DSH 窗口内」处理。',
+      popupScopeUnknownReason: '未知原因',
+      popupTest: '测试置顶提示',
+      popupTesting: '正在打开…',
+      popupTestOk: '已弹出置顶小窗（15 秒后自动消失）；在 DSH 外也能看到即生效',
+      popupTestFail: '置顶提示不可用'
     }
 
     // ── 免责声明（长文折叠；勾选框二次确认）────────────────────────────────
@@ -560,6 +573,7 @@ window.__ModuleLoader__.load({
 .dsab-btn:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .dsab-btn[disabled]{opacity:.5;cursor:default}
 .dsab-status{font-size:12px;color:var(--dsw-alias-label-secondary)}
+.dsab-warn{font-size:12px;line-height:18px;color:var(--dsw-alias-state-warn-primary)}
 .dsab-advanced{border:1px solid var(--dsw-alias-border-l1);border-radius:8px;background:var(--dsw-alias-bg-base);padding:6px 10px}
 .dsab-advanced summary{cursor:pointer;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);list-style:none}
 .dsab-advanced summary::-webkit-details-marker{display:none}
@@ -717,6 +731,19 @@ window.__ModuleLoader__.load({
       const [shake, setShake] = React.useState(false)
       const [disclaimerOpen, setDisclaimerOpen] = React.useState(false)
       const [noticeTest, setNoticeTest] = React.useState('')
+      const [popup, setPopup] = React.useState(undefined)
+      const [popupTest, setPopupTest] = React.useState('')
+
+      /** 置顶提示的能力 / 生效状态：拿不到就按「不可用」显示，不阻塞设置页。 */
+      const loadPopup = React.useCallback(async () => {
+        try {
+          const response = await fetch(ROUTE + '/popup-status', { credentials: 'same-origin', headers: { accept: 'application/json' } })
+          const payload = await response.json()
+          setPopup(payload !== null && typeof payload === 'object' ? payload : null)
+        } catch {
+          setPopup(null)
+        }
+      }, [])
 
       const loadAll = React.useCallback(async (live) => {
         try {
@@ -765,8 +792,9 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         let mounted = true
         loadAll(() => mounted)
+        void loadPopup()
         return () => { mounted = false }
-      }, [loadAll])
+      }, [loadAll, loadPopup])
 
       const persist = async (next) => {
         setBusy(true)
@@ -788,6 +816,7 @@ window.__ModuleLoader__.load({
             } catch {
               /* 生效行保持旧值 */
             }
+            void loadPopup()
           } else {
             setStatus(TEXT.saveFailed)
           }
@@ -847,6 +876,23 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const runPopupTest = async () => {
+        setPopupTest('running')
+        try {
+          const response = await fetch(ROUTE + '/popup-test', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { accept: 'application/json' }
+          })
+          const payload = await response.json()
+          if (payload.ok === true) setPopupTest(TEXT.popupTestOk)
+          else setPopupTest(TEXT.popupTestFail + '：' + String(payload.reason ?? TEXT.popupScopeUnknownReason))
+          void loadPopup()
+        } catch {
+          setPopupTest(TEXT.popupTestFail)
+        }
+      }
+
       if (config === null) {
         return h('div', { className: 'dsab-settings' }, h(Styles, { key: 'styles' }), h('div', { className: 'dsab-note' }, TEXT.loading))
       }
@@ -898,6 +944,26 @@ window.__ModuleLoader__.load({
         : level === 'low' ? 'showLow'
         : level === 'medium' ? 'showMedium'
         : 'showHigh'
+
+      // 弹窗显示范围：请求值来自配置；实际是否生效以宿主 /popup-status 为准
+      // （非 Windows 桌面 / 缺 PowerShell / helper 启动失败都会自动退回 in-app）。
+      const popupScope = config.popupScope === 'topmost' ? 'topmost' : 'in-app'
+      const popupLoaded = popup !== undefined
+      const popupEffective = popupLoaded && popup !== null
+        ? (popup.effectivePopupScope === 'topmost' || popup.effective === 'topmost' ? 'topmost' : 'in-app')
+        : (popup === null ? 'in-app' : popupScope)
+      const popupIssue = popupScope !== 'topmost'
+        ? ''
+        : (popup === null
+            ? TEXT.popupStatusUnavailable
+            : (popupLoaded && popupEffective !== 'topmost'
+                ? TEXT.popupScopeUnsupported.replace('{reason}', String(popup.runtimeError || popup.reason || TEXT.popupScopeUnknownReason))
+                : ''))
+      const popupStateLabel = popupIssue !== '' || !popupLoaded || popup === null || popupScope !== 'topmost'
+        ? ''
+        : (popupEffective === 'topmost'
+            ? TEXT.popupScopeActive
+            : TEXT.popupScopeInAppActive)
 
       /** 中/高先开确认窗，确认后才真正保存。 */
       const toggleAuto = (level, value) => {
@@ -1077,6 +1143,32 @@ window.__ModuleLoader__.load({
                   h('span', null, (TEXT.autoRiskLabel && TEXT.autoRiskLabel[entry.risk]) ?? String(entry.risk ?? '')),
                   h('span', null, (TEXT.autoSourceLabel && TEXT.autoSourceLabel[entry.source]) ?? String(entry.source ?? '')),
                   h('span', null, entry.outcome === 'allowed' ? TEXT.autoOutcomeAllowed : TEXT.autoOutcomeManual)))))),
+        h('div', { className: 'dsab-field', key: 'popup' },
+          h('div', { className: 'dsab-fieldHead' },
+            h('span', { className: 'dsab-fieldLabel' }, TEXT.popupScopeLabel)),
+          h('select', {
+            className: 'dsab-select',
+            value: popupScope,
+            onChange: (event) => {
+              setPopupTest('')
+              update({ popupScope: event.target.value })
+            }
+          },
+            h('option', { value: 'in-app' }, TEXT.popupScopeInApp),
+            h('option', { value: 'topmost' }, TEXT.popupScopeTopmost)),
+          h('div', { className: 'dsab-hint' }, TEXT.popupScopeHint),
+          popupIssue === '' ? null : h('div', { className: 'dsab-warn' }, popupIssue),
+          popupScope === 'in-app'
+            ? null
+            : h('div', { className: 'dsab-actions' },
+              h('button', {
+                type: 'button',
+                className: 'dsab-btn',
+                onClick: runPopupTest,
+                disabled: popupTest === 'running'
+              }, popupTest === 'running' ? TEXT.popupTesting : TEXT.popupTest),
+              popupTest !== '' && popupTest !== 'running' ? h('span', { className: 'dsab-status' }, popupTest) : null),
+          popupStateLabel === '' ? null : h('div', { className: 'dsab-hint' }, popupStateLabel)),
         h('div', { className: 'dsab-field', key: 'test' },
           h('div', { className: 'dsab-fieldHead' },
             h('span', { className: 'dsab-fieldLabel' }, '验证')),

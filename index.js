@@ -15,6 +15,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renam
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { isProvablyReadOnlyShell, isStructurallyReadOnly, reviewRisk } from './auto.js'
+import { POPUP_SCOPES, createTopmostPopup, summarizeCall } from './topmost.js'
 
 const PLUGIN = 'dsh-approval-brief'
 const ROUTE = '/approval-brief'
@@ -47,6 +48,9 @@ const DEFAULT_CONFIG = {
   mode: 'full',
   // zh = 简体中文；en = English
   language: 'zh',
+  // in-app = 提示只出现在 DSH 窗口内（默认）
+  // topmost = DSH 不在前台时，额外用系统置顶小窗显示待审批摘要与自动通过提示
+  popupScope: 'in-app',
   provider: '',
   model: '',
   reasoningEffort: 'max',
@@ -69,7 +73,8 @@ function state() {
       autoInFlight: 0,
       autoRiskCache: new Map(),
       autoClients: new Set(),
-      autoNoticeSeq: 0
+      autoNoticeSeq: 0,
+      popup: null
     }
     holder[STATE_KEY] = current
   }
@@ -83,6 +88,7 @@ function state() {
   if (!(current.autoRiskCache instanceof Map)) current.autoRiskCache = new Map()
   if (!(current.autoClients instanceof Set)) current.autoClients = new Set()
   if (typeof current.autoNoticeSeq !== 'number' || !Number.isFinite(current.autoNoticeSeq)) current.autoNoticeSeq = 0
+  if (current.popup === undefined) current.popup = null
   return current
 }
 
@@ -141,6 +147,7 @@ function normalizeConfig(value) {
   if (value.reasoningEffort === 'low' || value.reasoningEffort === 'high' || value.reasoningEffort === 'max') {
     out.reasoningEffort = value.reasoningEffort
   }
+  if (POPUP_SCOPES.includes(value.popupScope)) out.popupScope = value.popupScope
   if (value.auto !== null && typeof value.auto === 'object' && !Array.isArray(value.auto)) {
     for (const key of Object.keys(DEFAULT_AUTO)) {
       if (typeof value.auto[key] === 'boolean') out.auto[key] = value.auto[key]
@@ -282,6 +289,68 @@ function showFlagFor(auto, level) {
   return false
 }
 
+// ── 置顶提示镜像（Windows 桌面版；只提醒，不裁决）──────────────────────────
+// 审批的唯一事实来源仍是浏览器里的审批卡；置顶窗只显示「有待审批」的摘要并
+// 提供「回到 DSH 处理」。系统级能力不可用时 effective 自动退回 'in-app'。
+
+function currentPopup() {
+  try {
+    const popup = state().popup
+    return popup !== null && typeof popup === 'object' ? popup : null
+  } catch {
+    return null
+  }
+}
+
+/** 配置请求了 topmost 时，返回实际生效值（能力不可用时自动退回 in-app）。 */
+function effectivePopupScope(config) {
+  if (config.popupScope !== 'topmost') return 'in-app'
+  const popup = currentPopup()
+  if (popup === null) return 'in-app'
+  try {
+    return popup.effective('topmost')
+  } catch {
+    return 'in-app'
+  }
+}
+
+/**
+ * 人工审批路径：在 next() 期间把「有待审批」镜像到置顶窗。
+ * 只做镜像：返回的清理函数只负责撤掉提示，审批结果仍完全由 next() 决定。
+ */
+function mirrorPendingApproval(request) {
+  try {
+    const config = readConfig()
+    if (config.popupScope !== 'topmost') return null
+    const popup = currentPopup()
+    if (popup === null || popup.active('topmost') !== true) return null
+    popup.setLanguage(config.language)
+    const callId = typeof request?.callId === 'string' ? request.callId : ''
+    const toolName = String(request?.toolName ?? '')
+    let tool = toolName
+    let summary = ''
+    let risk = ''
+    if (callId !== '') {
+      const call = pendingCallOf(request?.agent, callId)
+      if (call !== null) {
+        if (call.name !== '') tool = call.name
+        summary = summarizeCall(call.name === '' ? toolName : call.name, call.arguments)
+      }
+      risk = cachedRisk(callId) ?? ''
+    }
+    return popup.beginApproval({
+      callId,
+      tool,
+      summary,
+      risk,
+      reason: typeof request?.reason === 'string' ? request.reason : ''
+    })
+  } catch (error) {
+    trace('popup: pending mirror failed: ' + String((error && error.message) || error))
+    return null
+  }
+}
+
 function sleep(ms) {
   return new Promise((resolve) => {
     const timer = setTimeout(resolve, ms)
@@ -304,6 +373,8 @@ function broadcastAuto(notice) {
 
 /**
  * 放行并在需要时先推通知（通知可见时多等 800ms，让用户先看见再执行）。
+ * 同一份提示会同时发给页面右下角浮层（原逻辑）和置顶小窗（仅 popupScope=topmost）。
+ * 置顶窗只是镜像：这里不产生也不改变任何审批结果。
  * @param {object} entry - tool/callId/risk/level/source/reason
  * @param {object} auto - 当前 auto 配置
  * @returns {Promise<'allowed-once'>}
@@ -319,19 +390,37 @@ async function grantWithNotice(entry, auto) {
     reason: entry.reason
   })
   const store = state()
-  if (showFlagFor(auto, entry.level) && store.autoClients.size > 0) {
-    store.autoNoticeSeq += 1
-    broadcastAuto({
-      seq: store.autoNoticeSeq,
-      at: new Date().toISOString(),
-      tool: entry.tool,
-      risk: entry.risk,
-      level: entry.level,
-      source: entry.source,
-      reason: typeof entry.reason === 'string' ? entry.reason.slice(0, 200) : ''
-    })
-    trace('auto: notice seq=' + store.autoNoticeSeq + ' level=' + String(entry.level))
-    await sleep(800)
+  if (showFlagFor(auto, entry.level)) {
+    const popup = currentPopup()
+    let popupShown = false
+    try {
+      const config = readConfig()
+      if (config.popupScope === 'topmost' && popup !== null && popup.active(config.popupScope) === true) {
+        popup.setLanguage(config.language)
+        popupShown = popup.notice({
+          tool: entry.tool,
+          risk: entry.risk,
+          level: entry.level,
+          reason: entry.reason
+        }) === true
+      }
+    } catch (error) {
+      trace('popup: auto notice failed: ' + String((error && error.message) || error))
+    }
+    if (store.autoClients.size > 0) {
+      store.autoNoticeSeq += 1
+      broadcastAuto({
+        seq: store.autoNoticeSeq,
+        at: new Date().toISOString(),
+        tool: entry.tool,
+        risk: entry.risk,
+        level: entry.level,
+        source: entry.source,
+        reason: typeof entry.reason === 'string' ? entry.reason.slice(0, 200) : ''
+      })
+      trace('auto: notice seq=' + store.autoNoticeSeq + ' level=' + String(entry.level))
+    }
+    if (store.autoClients.size > 0 || popupShown) await sleep(800)
   }
   return 'allowed-once'
 }
@@ -800,6 +889,21 @@ function registerRoutes(ctx, webServer) {
         const raw = await readBody(req, MAX_BODY_BYTES)
         const patch = JSON.parse(raw)
         const config = writeConfig(patch)
+        // 显示范围/语言变化后让置顶窗重读配置；用户重新选一次「置顶提示」等于重试。
+        try {
+          const popup = currentPopup()
+          if (popup !== null) {
+            popup.setLanguage(config.language)
+            if (patch !== null && typeof patch === 'object' && typeof patch.popupScope === 'string') {
+              popup.resetRuntime()
+              // 切回「仅 DSH 窗口内」时立刻撤掉已有的置顶提示，不等审批结束。
+              if (config.popupScope !== 'topmost') popup.clear()
+            }
+            popup.refresh()
+          }
+        } catch {
+          /* 置顶提示配置刷新失败不影响保存 */
+        }
         sendJson(res, 200, { ok: true, config })
       } catch (error) {
         sendJson(res, 400, { ok: false, message: String((error && error.message) || error) })
@@ -992,7 +1096,10 @@ function registerRoutes(ctx, webServer) {
         inFlight: store.autoInFlight,
         clients: store.autoClients.size,
         recent: store.autoLog.slice(-10)
-      }
+      },
+      popup: currentPopup() === null
+        ? { supported: false, reason: '置顶提示模块未加载', effective: 'in-app' }
+        : currentPopup().status(config.popupScope)
     })
   })
 
@@ -1060,6 +1167,64 @@ function registerRoutes(ctx, webServer) {
     if (store.autoClients.size > 0) broadcastAuto(notice)
     trace('auto: test notice seq=' + notice.seq + ' clients=' + store.autoClients.size)
     sendJson(res, 200, { ok: true, clients: store.autoClients.size, notice })
+  })
+
+  // 置顶提示的当前能力与生效状态：设置页据此显示「已生效 / 已自动退回 + 原因」。
+  route('/popup-status', async (req, res) => {
+    const rejected = trustRejection(req)
+    if (rejected !== undefined) {
+      sendJson(res, rejected, { ok: false })
+      return
+    }
+    if (req.method !== 'GET') {
+      sendJson(res, 405, { ok: false })
+      return
+    }
+    const config = readConfig()
+    const popup = currentPopup()
+    const base = popup === null
+      ? { supported: false, reason: '置顶提示模块未加载', effective: 'in-app', requested: config.popupScope }
+      : popup.status(config.popupScope)
+    sendJson(res, 200, {
+      ok: true,
+      popupScope: config.popupScope,
+      effectivePopupScope: effectivePopupScope(config),
+      ...base
+    })
+  })
+
+  // 设置页的「测试置顶提示」：强制弹一次 15 秒的测试提示，并等 helper 真正就绪。
+  route('/popup-test', async (req, res) => {
+    const rejected = trustRejection(req)
+    if (rejected !== undefined) {
+      sendJson(res, rejected, { ok: false })
+      return
+    }
+    if (req.method !== 'POST') {
+      sendJson(res, 405, { ok: false })
+      return
+    }
+    const config = readConfig()
+    const popup = currentPopup()
+    if (popup === null) {
+      sendJson(res, 200, { ok: false, reason: '置顶提示模块未加载', requested: config.popupScope })
+      return
+    }
+    let result
+    try {
+      popup.setLanguage(config.language)
+      result = await popup.testWindow(config.popupScope)
+    } catch (error) {
+      result = { ok: false, reason: String((error && error.message) || error) }
+    }
+    trace('popup: test requested=' + config.popupScope + ' ok=' + String(result.ok === true)
+      + (result.ok === true ? '' : ' reason=' + String(result.reason ?? '')))
+    sendJson(res, 200, {
+      ok: result.ok === true,
+      reason: result.ok === true ? '' : String(result.reason ?? '未知原因'),
+      requested: config.popupScope,
+      effective: popup.status(config.popupScope).effective
+    })
   })
 
   // 页面收到通知后的回执：只用于排障（确认通知真的送达）。
@@ -1151,6 +1316,26 @@ export function apply(ctx) {
   // 会抛 "cannot get property \"webServer\" without inject" 并让整行 fiber 失败。
   // 需要探测服务时一律用 ctx.get('name')。
   trace('apply() enter; hasLlm=' + (typeof ctx.llm?.stream === 'function'))
+
+  // 置顶提示：只在 Windows 桌面版可用；拿不到能力时 status() 会给出原因，
+  // 行为自动退回「仅 DSH 窗口内」，绝不抛、绝不阻塞审批。
+  try {
+    const popup = createTopmostPopup({ trace })
+    store.popup = popup
+    popup.setLanguage(readConfig().language)
+    ctx.effect(() => () => {
+      try {
+        popup.dispose()
+      } catch {
+        /* 退出清理失败不影响宿主 */
+      }
+      if (store.popup === popup) store.popup = null
+    }, 'approval-brief: topmost popup')
+    trace('topmost popup prepared: ' + JSON.stringify(popup.status(readConfig().popupScope)))
+  } catch (error) {
+    store.popup = null
+    trace('topmost popup init failed: ' + String((error && error.message) || error))
+  }
   try {
     // 旁听审批：记录会话模型与元数据供说明生成使用，并在需要时自动放行。
     // prepend：确保在浏览器审批面板之前拿到请求，这样自动通过时卡片不会出现。
@@ -1186,7 +1371,36 @@ export function apply(ctx) {
       } catch (error) {
         trace('auto decide failed: ' + String((error && error.message) || error))
       }
-      return next()
+      // 人工审批：审批卡（浏览器侧）是唯一裁决入口。置顶窗只镜像提示，
+      // next() 仍原样交给后续 answerer；镜像清理放在 finally，任何路径都撤。
+      const closeMirror = mirrorPendingApproval(request)
+      const onAbort = () => {
+        try {
+          if (typeof closeMirror === 'function') closeMirror()
+        } catch {
+          /* 置顶提示清理失败不影响审批 */
+        }
+      }
+      const signal = request?.signal
+      try {
+        if (signal !== undefined && typeof signal.addEventListener === 'function') signal.addEventListener('abort', onAbort, { once: true })
+      } catch {
+        /* 忽略无法监听的 signal */
+      }
+      try {
+        return await next()
+      } finally {
+        try {
+          if (signal !== undefined && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', onAbort)
+        } catch {
+          /* 忽略 */
+        }
+        try {
+          if (typeof closeMirror === 'function') closeMirror()
+        } catch {
+          /* 置顶提示清理失败不影响审批结果 */
+        }
+      }
     }, { prepend: true })
     trace('approval listener registered')
   } catch (error) {
@@ -1233,4 +1447,4 @@ export function apply(ctx) {
 }
 
 /** 只给离线单测用的内部函数，宿主不会读取。 */
-export const __test = { normalizeConfig, pendingCallOf }
+export const __test = { normalizeConfig, pendingCallOf, mirrorPendingApproval, effectivePopupScope }

@@ -4,6 +4,8 @@
 
 说明只显示在卡片里，**不写入会话，也不改变父代理的上下文**。
 
+另外提供「弹窗显示范围」：默认只在 DSH 窗口内提示；也可以打开**置顶提示**，切到别的程序（含全屏）时用系统置顶小窗看到待审批 / 自动通过提示，并一键回到 DSH 处理（批准仍在原审批卡里完成）。
+
 ![status](https://img.shields.io/badge/DSH-0.2.2--rc.1%20%E2%80%93%200.2.x-blue)
 
 ## 它做什么
@@ -34,7 +36,7 @@ DSH 的审批弹窗默认只显示要执行的命令。这个插件在弹窗详�
 
 | 部分 | 关键实现 |
 |---|---|
-| 宿主半区 | `ctx.on('approval/request')` 旁听并 `return next()`；`ctx.modelController.catalog()` 读模型目录；`ctx.llm.stream()` 生成；`ctx.webServer.register()` 暴露 6 条路由；配置存 `<profile>/data/dsh-approval-brief/config.json` |
+| 宿主半区 | `ctx.on('approval/request')` 旁听并 `return next()`；`ctx.modelController.catalog()` 读模型目录；`ctx.llm.stream()` 生成；`ctx.webServer.register()` 暴露 12 条路由（含置顶提示的 `/popup-status`、`/popup-test`）；配置存 `<profile>/data/dsh-approval-brief/config.json` |
 | 浏览器半区 | 注册 `conversation.approval.detail` 槽位（`priority: -1` 遮蔽官方渲染器，因此命令由本插件重画）；注册 `settings.section` 作为「审批解释」设置页 |
 | 装配层 | `package.json` 的 `dsh.bundle.patch` + `dsh.client`，`cordis.patch.yml` 插入一行 Loader row |
 | 不变量 | 不写系统提示、不追加会话事件、不参与审批裁决、解释不落会话日志 |
@@ -45,9 +47,9 @@ DSH 的审批弹窗默认只显示要执行的命令。这个插件在弹窗详�
 
 | 客户端 | 状态 |
 |---|---|
-| DSH Desktop（Electron，Windows） | ✅ 实测通过（DSH 0.2.2-rc.5） |
-| `dsh web`（浏览器打开） | ✅ 代码同源，使用 Web 客户端槽位，未单独实测 |
-| macOS / Linux 桌面 | ⚠️ 未实测；插件无平台相关代码，理论上可用 |
+| DSH Desktop（Electron，Windows） | ✅ 实测通过（DSH 0.2.2-rc.5）；置顶提示只在此环境可用 |
+| `dsh web`（浏览器打开） | ✅ 代码同源，使用 Web 客户端槽位，未单独实测；置顶提示自动退回「仅 DSH 窗口内」 |
+| macOS / Linux 桌面 | ⚠️ 未实测；基础功能（说明 + 自动审批 + 页内提示）无平台相关代码，理论上可用；置顶提示会明确降级 |
 | 其他 DSH 客户端 | ❓ 取决于它是否提供 `conversation.approval.detail` 槽位与 `ctx.llm` |
 
 声明兼容范围：`engines.dsh: >=0.2.2-rc.1 <0.3.0-0`。DSH 大版本升级后若槽位或审批事件改名，需要适配。
@@ -76,6 +78,7 @@ dsh plugin --profile desktop add github:qingweimahuadong/dsh-approval-brief
 - **解释模式**：完整 / 简洁；
 - **解释语言**：中文 / English；选中后说明正文与卡片上的标签都用该语言；
 - **解释模型**：默认「跟随当前会话模型」；下拉里的条目来自与右下角模型菜单同源的宿主目录，选中即生效（无需额外保存）；
+- **弹窗显示范围**：默认「仅 DSH 窗口内」；可选「置顶提示：切到其他程序 / 全屏也能看到」，见下节；
 - **测试一次**：用当前设置生成一份示例说明并就地显示，不弹审批、不影响会话。
 
 ## 自动审批（v0.2，危险）
@@ -109,6 +112,29 @@ dsh plugin --profile desktop add github:qingweimahuadong/dsh-approval-brief
 - 每次自动判定记录在 `<profile>/data/dsh-approval-brief/auto-approve.log`，设置页可看最近记录。
 - 只产生 `allowed-once`，不产生持久授权，也不改变 DSH 的沙箱/审批策略。
 
+## 弹窗显示范围（置顶提示，Windows 桌面版）
+
+**设置 → 审批解释 → 弹窗显示范围**，两个取值：
+
+| 取值 | 行为 |
+|---|---|
+| **仅 DSH 窗口内**（默认） | 与原来完全一致：审批说明、自动通过提示只画在 DSH 页面里（原审批卡 + 右下角浮层）。 |
+| **置顶提示：切到其他程序 / 全屏也能看到** | DSH 窗口不在前台时，额外用一个系统置顶小窗显示「待审批摘要 / 最近自动通过」和「回到 DSH 处理」按钮；DSH 一回到前台，小窗自动隐藏。首次配置后可用旁边的「测试置顶提示」按钮强制弹一次 15 秒测试窗。 |
+
+**置顶窗只是镜像，不参与裁决**：
+
+- 批准 / 拒绝仍然只能在 DSH 里那张原审批卡里完成；点置顶窗（包括标题、摘要、任何位置）都不会产生「允许」，也不会绕过原审批流程。
+- 做不到「在置顶窗里就地批准」是刻意的：审批的唯一事实来源是浏览器侧的审批卡，系统级提示只是提醒。置顶窗的按钮只有一个真正的动作——把 DSH 切回前台。
+- 小窗由插件宿主 spawn 的 PowerShell + WinForms 进程绘制，**不是** DSH 的 Electron 窗口：DSH 桌面版没有给插件创建窗口/置顶窗口的官方 API，插件宿主只是普通 Node 子进程。因此小窗只承载摘要与「回到 DSH」，不能承载原审批卡。
+- 小窗出现/隐藏/关闭不会抢走焦点；只有你点「回到 DSH 处理」时才会把 DSH 拉到前台。
+- 测试按钮只在「置顶提示」模式下显示；测试提示 15 秒后自动消失，不会产生真实审批。
+
+**降级路径（不会静默失败）**：
+
+- 只在 **Windows + DSH 桌面版 + 有 Windows PowerShell** 时可用；
+- macOS / Linux、`dsh web`（浏览器打开）、找不到 `powershell.exe`、helper 启动失败、系统策略禁止运行脚本时：设置页会显示原因，行为自动退回「仅 DSH 窗口内」，审批卡与自动审批完全不受影响；
+- 「全屏」也有边界：置顶小窗会盖在无边框全屏和多数全屏应用上；**独占全屏**（部分游戏）与 Windows 的专注助手 / 勿扰模式可能挡住或抑制系统置顶窗口，系统层面没有稳定 API 能保证覆盖独占全屏。遇到这种情况，退回 DSH 页内提示仍可用。
+
 ## 想自己复刻这个插件？
 
 如果别人的 DSH 客户端不支持，可以把这个文件整段复制给那边的 DSH/DeepSeek 对话，让它按规格重做一个：
@@ -119,6 +145,7 @@ dsh plugin --profile desktop add github:qingweimahuadong/dsh-approval-brief
 
 - 不写系统提示、不写 AGENTS.md、不追加会话事件；父代理看到的东西与没装插件时完全一致。
 - **默认不参与审批裁决**：自动审批全部关闭时，旁听 `approval/request` 后永远 `return next()`；只有显式打开对应开关时，才会对命中的请求返回 `allowed-once`。
+- 置顶提示同样是旁路：它只镜像「有待审批 / 刚自动通过」，返回审批结果的路径始终只有原审批卡（或你显式开启的自动审批）。
 - 解释不落会话日志，因此事后无法回看（设计如此）。
 - 本地缓存 10 分钟；切换模式会重新生成。
 
@@ -129,17 +156,22 @@ dsh plugin --profile desktop add github:qingweimahuadong/dsh-approval-brief
 - 模型目录取决于宿主是否暴露 `modelController`；不可用时下拉只显示「跟随当前会话模型」。
 - 自动审批的评审会额外花一次模型调用；审批请求本身不带实参，插件靠 `callId` 从会话日志找回，找不到就不自动判。
 - 说明由插件自己的客户端代码渲染。如果审批出现时插件正好被停用或正在重载（最常见的是「启用插件」那张卡），卡里不会有说明，或提示「连不上插件宿主」并给「重试」；审批本身不受影响，批准后刷新页面或点重试即可。
+- 置顶提示需要插件宿主与 DSH 桌面版；`dsh web` / 非 Windows 会显示原因并自动退回页内提示。helper 进程异常退出时设置页会显示原因，下一次重新选择「置顶提示」或重启 DSH 会重试。
+- 置顶提示不覆盖「独占全屏」与系统勿扰模式；「测试置顶提示」能验证系统是否允许显示，但无法保证所有全屏场景。
 
 ## 开发
 
 ```
-index.js         宿主半区：审批旁听、自动判定、生成、HTTP 路由、配置读写
+index.js         宿主半区：审批旁听、自动判定、生成、HTTP 路由、配置读写、置顶提示接线
 auto.js          只读判定、评审提示词与解析、风险评审调用
+topmost.js       置顶提示：能力探测、镜像状态机、helper 进程生命周期（纯 Node，可单测）
+topmost-popup.ps1 Windows 置顶小窗 helper（PowerShell 5.1 + WinForms，纯 ASCII，文案由状态文件注入）
 client.js        浏览器半区：审批卡详情渲染 + 设置页
 cordis.patch.yml 装配层
 locale/*.json    插件元数据（中/英）
 scripts/smoke-host.mjs  宿主冒烟测试（严格 Proxy 模拟 Cordis 守卫）
 scripts/smoke-auto.mjs  只读判定、风险 JSON、配置合并的离线单测
+scripts/smoke-topmost.mjs 置顶提示的配置、镜像状态机、降级上报与 helper -DryRun 测试
 ```
 
 改宿主代码需要重启 DSH；改 `client.js` 只需刷新页面。
