@@ -89,7 +89,7 @@ dsh-approval-brief/
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": { "platform": "web", "immediately": true, "inject": [] }
   },
-  "engines": { "dsh": ">=0.2.2-rc.1 <0.3.0-0" }
+  "engines": { "dsh": ">=0.2.2-rc.1 <0.4.0-0" }
 }
 ```
 

@@ -1,6 +1,6 @@
 {
   "name": "dsh-approval-brief",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Explain a pending permission request inside the DSH approval card, with an optional risk-based auto-approve (read-only, low, medium and high) and an audit trail. 审批弹窗内的授权说明，外加按风险自动审批（只读/低/中/高）与审计记录。",
   "type": "module",
   "license": "MIT",

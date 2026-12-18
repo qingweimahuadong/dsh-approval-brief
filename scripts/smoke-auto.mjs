@@ -75,6 +75,13 @@ for (const [tool, value, expected, label] of shellCases) {
   check('shell 只读判定：' + label, actual === expected, '实际=' + actual)
 }
 
+// DSH 0.3.0-rc.4：Bash 执行层接受省略 description。审批判定只依赖 command，
+// 不能因为缺少这个 UI 标签而漏判只读或误放行写命令。
+check('rc.4 省略 description：只读 Bash 仍判只读',
+  isProvablyReadOnlyShell('bash', args({ command: 'git status' })) === true)
+check('rc.4 省略 description：写 Bash 仍判非只读',
+  isProvablyReadOnlyShell('bash', args({ command: 'git push origin main' })) === false)
+
 // ── 评审 JSON ───────────────────────────────────────────────────────────────
 try {
   const parsed = parseRiskJson('{"risk":"low","reason":"read only"}')

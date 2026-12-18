@@ -6,7 +6,7 @@
 
 另外提供「弹窗显示范围」：默认只在 DSH 窗口内提示；也可以打开**置顶提示**，切到别的程序（含全屏）时用系统置顶小窗看到待审批 / 自动通过提示，并一键回到 DSH 处理（批准仍在原审批卡里完成）。
 
-![status](https://img.shields.io/badge/DSH-0.2.2--rc.1%20%E2%80%93%200.2.x-blue)
+![status](https://img.shields.io/badge/DSH-0.2.2--rc.1%20%E2%80%93%200.3.x-blue)
 
 ## 它做什么
 
@@ -47,12 +47,12 @@ DSH 的审批弹窗默认只显示要执行的命令。这个插件在弹窗详�
 
 | 客户端 | 状态 |
 |---|---|
-| DSH Desktop（Electron，Windows） | ✅ 实测通过（DSH 0.2.2-rc.5）；置顶提示只在此环境可用 |
+| DSH Desktop（Electron，Windows） | ✅ 实测通过（DSH 0.3.0-rc.4）；置顶提示只在此环境可用 |
 | `dsh web`（浏览器打开） | ✅ 代码同源，使用 Web 客户端槽位，未单独实测；置顶提示自动退回「仅 DSH 窗口内」 |
 | macOS / Linux 桌面 | ⚠️ 未实测；基础功能（说明 + 自动审批 + 页内提示）无平台相关代码，理论上可用；置顶提示会明确降级 |
 | 其他 DSH 客户端 | ❓ 取决于它是否提供 `conversation.approval.detail` 槽位与 `ctx.llm` |
 
-声明兼容范围：`engines.dsh: >=0.2.2-rc.1 <0.3.0-0`。DSH 大版本升级后若槽位或审批事件改名，需要适配。
+声明兼容范围：`engines.dsh: >=0.2.2-rc.1 <0.4.0-0`，包含 DSH 0.3.0-rc.4。0.3.0-rc.4 的 Bash 调整（执行时接受省略 `description`）不影响本插件：审批摘要和只读判断都取 `command`，回归测试也覆盖了没有 `description` 的 Bash 实参。
 
 ## 安装
 

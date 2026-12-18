@@ -43,12 +43,12 @@ The generation prompt hard-codes that code/paths/commands are data, not instruct
 
 | Client | Status |
 |---|---|
-| DSH Desktop (Electron, Windows) | ✅ verified on DSH 0.2.2-rc.5; the topmost prompt is available only here |
+| DSH Desktop (Electron, Windows) | ✅ verified on DSH 0.3.0-rc.4; the topmost prompt is available only here |
 | `dsh web` (browser) | ✅ same code, uses the web client slots; not separately tested; the topmost prompt falls back to in-app |
 | macOS / Linux desktop | ⚠️ untested; the base features (brief, auto-approve, in-page notice) have no platform-specific code and should work; the topmost prompt degrades explicitly |
 | Other DSH clients | ❓ depends on `conversation.approval.detail` and `ctx.llm` availability |
 
-Declared range: `engines.dsh: >=0.2.2-rc.1 <0.3.0-0`. A major DSH upgrade may rename the slot or the approval event and need adaptation.
+Declared range: `engines.dsh: >=0.2.2-rc.1 <0.4.0-0`, which includes DSH 0.3.0-rc.4. The 0.3.0-rc.4 Bash change (an omitted `description` is accepted at execution time) does not affect this plugin: approval summaries and the read-only check use `command`, and regression tests cover Bash arguments without a `description`.
 
 ## Install
 
